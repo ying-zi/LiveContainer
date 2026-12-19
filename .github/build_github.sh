@@ -6,7 +6,7 @@
 # custom patch stored at the repository root, then packages an unsigned IPA.
 # Once the branch tree is fully synced this can go back to packaging the
 # archive produced by the workflow's Archive step.
-set -eu
+set -eux
 
 UPSTREAM_SHA="8db91242de6e8aba139bbb97dcd897dc7ea6294b"
 WORKSPACE="${GITHUB_WORKSPACE:-$PWD}"
@@ -20,7 +20,7 @@ git checkout --quiet "$UPSTREAM_SHA"
 git submodule update --init --recursive
 
 echo "Applying custom 3.8.16 patch"
-base64 -d "$WORKSPACE/custom-3.8.16.patch.gz.b64" | gzip -d > "$BUILD_DIR/custom.patch"
+python3 -c "import base64,gzip,sys; sys.stdout.buffer.write(gzip.decompress(base64.b64decode(open(sys.argv[1],'rb').read())))" "$WORKSPACE/custom-3.8.16.patch.gz.b64" > "$BUILD_DIR/custom.patch"
 git apply "$BUILD_DIR/custom.patch"
 
 # Prefer the newest Xcode installed on the runner (upstream needs Xcode 27).
