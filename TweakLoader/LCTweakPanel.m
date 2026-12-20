@@ -24,7 +24,6 @@
 @property (nonatomic, strong) NSURL *url;
 @property (nonatomic, assign) BOOL isGlobal;
 @property (nonatomic, assign) BOOL fileDisabled; // 文件名带 .disabled，面板不可开启
-@property (nonatomic, assign) BOOL filterExcluded; // 同名 plist 的 Filter 明确不含当前进程
 @end
 @implementation LCTweakEntry
 @end
@@ -405,52 +404,6 @@ static const void *kLCGestureAttachedKey = &kLCGestureAttachedKey;
     return [baseName hasSuffix:@".dylib"] || [baseName hasSuffix:@".framework"];
 }
 
-// 同名 plist 的 Filter 定义适用范围（如仅针对主 App 美化的插件写主 App 的
-// Bundle ID）：Filter 明确写了 Bundles/Executables 且都不含当前进程的，
-// 面板不显示、客体不加载；无 plist / 无 Filter / 只有 Classes 的按现状
-// 视为适用于当前进程（Classes 需加载后才能判，不在此排除）。
-// 当前进程身份：客体内为客体原 Bundle ID，主进程（LCLoadTweaksToSelf）
-// 为主 App Bundle ID，故主 App 专属插件在主进程照常加载、客体里自动排除。
-+ (BOOL)filterExcludesEntryAtURL:(NSURL *)url baseName:(NSString *)baseName {
-    NSString *stem = baseName.stringByDeletingPathExtension;
-    NSString *dir = url.path.stringByDeletingLastPathComponent;
-    NSDictionary *plist = nil;
-    for (NSString *name in @[[stem stringByAppendingPathExtension:@"plist"],
-                             [stem stringByAppendingString:@".plist.disabled"]]) {
-        plist = [NSDictionary dictionaryWithContentsOfFile:
-                 [dir stringByAppendingPathComponent:name]];
-        if ([plist isKindOfClass:NSDictionary.class]) break;
-        plist = nil;
-    }
-    NSDictionary *filter = plist[@"Filter"];
-    if (![filter isKindOfClass:NSDictionary.class]) return NO;
-    NSArray *bundles = filter[@"Bundles"];
-    NSArray *executables = filter[@"Executables"];
-    BOOL hasBundles = [bundles isKindOfClass:NSArray.class] && bundles.count > 0;
-    BOOL hasExecutables = [executables isKindOfClass:NSArray.class] && executables.count > 0;
-    if (!hasBundles && !hasExecutables) return NO;
-    if (hasBundles) {
-        NSString *currentBundleId = NSUserDefaults.lcGuestAppId
-            ?: NSUserDefaults.lcMainBundle.bundleIdentifier;
-        for (id item in bundles) {
-            if ([item isKindOfClass:NSString.class] && currentBundleId &&
-                [item caseInsensitiveCompare:currentBundleId] == NSOrderedSame) {
-                return NO;
-            }
-        }
-    }
-    if (hasExecutables) {
-        NSString *currentExecutable = NSBundle.mainBundle.executablePath.lastPathComponent;
-        for (id item in executables) {
-            if ([item isKindOfClass:NSString.class] && currentExecutable &&
-                [item isEqualToString:currentExecutable]) {
-                return NO;
-            }
-        }
-    }
-    return YES;
-}
-
 + (LCTweakEntry *)entryWithURL:(NSURL *)url key:(NSString *)key isGlobal:(BOOL)isGlobal {
     NSString *fileName = url.lastPathComponent;
     BOOL fileDisabled = [fileName hasSuffix:@".disabled"];
@@ -465,7 +418,6 @@ static const void *kLCGestureAttachedKey = &kLCGestureAttachedKey;
     entry.url = url;
     entry.isGlobal = isGlobal;
     entry.fileDisabled = fileDisabled;
-    entry.filterExcluded = [self filterExcludesEntryAtURL:url baseName:baseName];
     return entry;
 }
 
@@ -537,14 +489,9 @@ static const void *kLCGestureAttachedKey = &kLCGestureAttachedKey;
             continue;
         }
         BOOL entryWins = NO;
-        if (current.filterExcluded && !entry.filterExcluded) {
-            // 适用当前进程的副本优先，免得被 Filter 排除的副本占位挡住能用的。
+        if (current.isGlobal && !entry.isGlobal) {
             entryWins = YES;
-        } else if (current.filterExcluded == entry.filterExcluded &&
-                   current.isGlobal && !entry.isGlobal) {
-            entryWins = YES;
-        } else if (current.filterExcluded == entry.filterExcluded &&
-                   current.isGlobal == entry.isGlobal &&
+        } else if (current.isGlobal == entry.isGlobal &&
                    current.fileDisabled && !entry.fileDisabled) {
             entryWins = YES;
         }
@@ -589,13 +536,12 @@ static const void *kLCGestureAttachedKey = &kLCGestureAttachedKey;
 }
 
 // 面板只显示明确应用于当前客体的插件：当前客体专属 + 全局未被主 App 关闭的。
-// 主 App 已关闭（.disabled 总开关）与 Filter 不含当前进程的直接排除、不置灰；
-// 崩溃自愈自动禁用的是
+// 主 App 已关闭（.disabled 总开关）直接排除、不置灰；崩溃自愈自动禁用的是
 // gDisabledKeys 而非 .disabled，仍保留显示供面板重新打开。
 + (void)rebuildDisplayEntries {
     NSMutableArray<LCTweakEntry *> *visible = [NSMutableArray array];
     for (LCTweakEntry *entry in [self orderedEntries]) {
-        if (!entry.fileDisabled && !entry.filterExcluded) [visible addObject:entry];
+        if (!entry.fileDisabled) [visible addObject:entry];
     }
     gDisplayEntries = visible;
 }
@@ -615,11 +561,6 @@ static const void *kLCGestureAttachedKey = &kLCGestureAttachedKey;
 + (BOOL)shouldSkipTweakAtURL:(NSURL *)url {
     NSString *key = gKeyByPath[url.path];
     if (key != nil) {
-        for (LCTweakEntry *entry in gEntries) {
-            if ([entry.key isEqualToString:key]) {
-                return entry.filterExcluded || [gDisabledKeys containsObject:key];
-            }
-        }
         return [gDisabledKeys containsObject:key];
     }
     // 不在去重后名单里、但同名插件已有一份胜出：这是落选副本，跳过防重复加载。
