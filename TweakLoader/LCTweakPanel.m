@@ -4,6 +4,7 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import "../LiveContainer/utils.h"
+#import "Localization.h"
 #include <execinfo.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
@@ -648,7 +649,7 @@ static const void *kLCGestureAttachedKey = &kLCGestureAttachedKey;
     if (suspectKey.length > 0 && gStreakSuspectCount >= 2 && gCrashDisableSuspect &&
         ![gDisabledKeys containsObject:suspectKey]) {
         [gDisabledKeys addObject:suspectKey];
-        [actions addObject:[NSString stringWithFormat:@"已自动禁用 %@",
+        [actions addObject:[NSString stringWithFormat:@"lc.tweakPanel.autoDisabled %@".loc,
                             suspectName.length > 0 ? suspectName : suspectKey]];
     }
     if (gStreakTotal >= 3 && gCrashDisableAll) {
@@ -659,7 +660,7 @@ static const void *kLCGestureAttachedKey = &kLCGestureAttachedKey;
                 added = YES;
             }
         }
-        if (added) [actions addObject:@"已自动禁用全部插件"];
+        if (added) [actions addObject:@"lc.tweakPanel.autoDisabledAll".loc];
     }
 
     NSDictionary *record = @{
@@ -911,8 +912,13 @@ static const void *kLCGestureAttachedKey = &kLCGestureAttachedKey;
 // ---------- 面板界面 ----------
 static NSString *LCDateString(NSTimeInterval time) {
     NSDateFormatter *formatter = [NSDateFormatter new];
-    formatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
-    formatter.dateFormat = @"yyyy-MM-dd HH:mm:ss";
+    // 日期格式跟随主 App 语言/区域（面板语言跟随主 App，不跟随客体）。
+    NSString *language = NSUserDefaults.lcMainBundle.preferredLocalizations.firstObject;
+    formatter.locale = language.length > 0
+        ? [NSLocale localeWithLocaleIdentifier:language]
+        : NSLocale.currentLocale;
+    formatter.dateStyle = NSDateFormatterMediumStyle;
+    formatter.timeStyle = NSDateFormatterMediumStyle;
     return [formatter stringFromDate:[NSDate dateWithTimeIntervalSince1970:time]];
 }
 
@@ -931,7 +937,7 @@ static NSString *LCDateString(NSTimeInterval time) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"插件管理";
+    self.title = @"lc.tweakPanel.title".loc;
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
     // 上：插件列表区限高、内部滚动；下：全部启停+崩溃自愈固定可见，不被顶出屏幕。
     _pluginTable = [[UITableView alloc] initWithFrame:CGRectZero
@@ -1108,7 +1114,7 @@ static NSString *LCDateString(NSTimeInterval time) {
             UITableViewCell *cell = [self layoutCellInTable:tableView identifier:@"empty"
                                                           showGrip:NO showTag:NO showSwitch:NO];
             UILabel *name = [cell.contentView viewWithTag:102];
-            name.text = @"无插件";
+            name.text = @"lc.tweakPanel.noTweaks".loc;
             name.textColor = UIColor.secondaryLabelColor;
             return cell;
         }
@@ -1120,7 +1126,7 @@ static NSString *LCDateString(NSTimeInterval time) {
         name.textColor = entry.fileDisabled ? UIColor.secondaryLabelColor
                                             : UIColor.labelColor;
         UILabel *tag = [cell.contentView viewWithTag:103];
-        tag.text = entry.isGlobal ? @"全局" : @"专属";
+        tag.text = entry.isGlobal ? @"lc.tweakPanel.global".loc : @"lc.tweakPanel.appSpecific".loc;
         UISwitch *toggle = [cell.contentView viewWithTag:104];
         toggle.on = [LCTweakPanel entryEnabled:entry];
         toggle.enabled = !entry.fileDisabled;
@@ -1134,7 +1140,7 @@ static NSString *LCDateString(NSTimeInterval time) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1
                                           reuseIdentifier:@"recordRow"];
         }
-        cell.textLabel.text = @"崩溃记录";
+        cell.textLabel.text = @"lc.tweakPanel.crashRecords".loc;
         cell.detailTextLabel.text = [NSString stringWithFormat:@"%lu",
                                      (unsigned long)LCTweakPanel.crashRecords.count];
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -1144,7 +1150,8 @@ static NSString *LCDateString(NSTimeInterval time) {
     UITableViewCell *cell = [self layoutCellInTable:tableView identifier:@"crashSwitch"
                                                   showGrip:NO showTag:NO showSwitch:YES];
     UILabel *name = [cell.contentView viewWithTag:102];
-    name.text = indexPath.row == 0 ? @"崩溃后禁用可疑插件" : @"崩溃后禁用全部插件";
+    name.text = indexPath.row == 0 ? @"lc.tweakPanel.disableSuspectAfterCrash".loc
+                                   : @"lc.tweakPanel.disableAllAfterCrash".loc;
     name.textColor = UIColor.labelColor;
     UISwitch *toggle = [cell.contentView viewWithTag:104];
     toggle.enabled = YES;
@@ -1257,8 +1264,8 @@ static NSString *LCDateString(NSTimeInterval time) {
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     cell.backgroundColor = UIColor.clearColor;
 
-    UIButton *enable = [self batchButtonWithTitle:@"全部启用" action:@selector(enableAllTapped)];
-    UIButton *disable = [self batchButtonWithTitle:@"全部禁用" action:@selector(disableAllTapped)];
+    UIButton *enable = [self batchButtonWithTitle:@"lc.tweakPanel.enableAll".loc action:@selector(enableAllTapped)];
+    UIButton *disable = [self batchButtonWithTitle:@"lc.tweakPanel.disableAll".loc action:@selector(disableAllTapped)];
     UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[enable, disable]];
     stack.axis = UILayoutConstraintAxisHorizontal;
     stack.distribution = UIStackViewDistributionFillEqually;
@@ -1333,7 +1340,7 @@ static NSString *LCDateString(NSTimeInterval time) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"崩溃记录";
+    self.title = @"lc.tweakPanel.crashRecords".loc;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
@@ -1357,7 +1364,7 @@ static NSString *LCDateString(NSTimeInterval time) {
     }
     NSArray<NSDictionary *> *records = LCTweakPanel.crashRecords;
     if (records.count == 0) {
-        cell.textLabel.text = @"无记录";
+        cell.textLabel.text = @"lc.tweakPanel.noRecords".loc;
         cell.textLabel.textColor = UIColor.secondaryLabelColor;
         cell.detailTextLabel.text = nil;
         cell.accessoryType = UITableViewCellAccessoryNone;
@@ -1394,21 +1401,25 @@ static NSString *LCDateString(NSTimeInterval time) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"详情";
+    self.title = @"lc.tweakPanel.details".loc;
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
     NSDictionary *record = self.record ?: @{};
     NSString *suspect = record[@"suspectName"];
     NSString *action = record[@"action"];
     NSMutableString *text = [NSMutableString string];
-    [text appendFormat:@"时间：%@\n", LCDateString([record[@"time"] doubleValue])];
-    [text appendFormat:@"原因：%@\n", record[@"reason"] ?: @""];
-    [text appendFormat:@"可疑插件：%@\n", suspect.length > 0 ? suspect : @"无"];
-    [text appendFormat:@"动作：%@\n", action.length > 0 ? action : @"无"];
-    [text appendFormat:@"连续崩溃：总计 %@ 次，可疑插件 %@ 次\n",
-        record[@"streakTotal"] ?: @0, record[@"streakSuspectCount"] ?: @0];
+    [text appendFormat:@"%@\n", [NSString stringWithFormat:@"lc.tweakPanel.detailTime %@".loc,
+        LCDateString([record[@"time"] doubleValue])]];
+    [text appendFormat:@"%@\n", [NSString stringWithFormat:@"lc.tweakPanel.detailReason %@".loc,
+        record[@"reason"] ?: @""]];
+    [text appendFormat:@"%@\n", [NSString stringWithFormat:@"lc.tweakPanel.detailSuspect %@".loc,
+        suspect.length > 0 ? suspect : @"lc.common.none".loc]];
+    [text appendFormat:@"%@\n", [NSString stringWithFormat:@"lc.tweakPanel.detailAction %@".loc,
+        action.length > 0 ? action : @"lc.common.none".loc]];
+    [text appendFormat:@"%@\n", [NSString stringWithFormat:@"lc.tweakPanel.detailStreak %@ %@".loc,
+        record[@"streakTotal"] ?: @0, record[@"streakSuspectCount"] ?: @0]];
     NSArray<NSString *> *frames = record[@"frames"];
     if ([frames isKindOfClass:NSArray.class] && frames.count > 0) {
-        [text appendString:@"\n栈帧：\n"];
+        [text appendFormat:@"\n%@\n", @"lc.tweakPanel.detailFrames".loc];
         for (NSString *frame in frames) [text appendFormat:@"%@\n", frame];
     }
     UITextView *textView = [UITextView new];
