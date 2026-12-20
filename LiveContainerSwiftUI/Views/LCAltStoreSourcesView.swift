@@ -468,8 +468,36 @@ enum AltStoreSourceLoader {
     /// The code itself is never sent with source/download requests.
     /// UDID + code only travel over HTTPS (http unlock URLs are
     /// upgraded to their https variant).
+    /// Whether a JSON-provided unlockURL is a redeem endpoint rather
+    /// than just a site/page link. Some sources put their homepage
+    /// (bare root, no path/query) in unlockURL; sending udid+code
+    /// there would be a wrong request, so those only serve as the
+    /// get-code page link.
+    static func isRedeemEndpoint(_ url: URL) -> Bool {
+        let path = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if !path.isEmpty { return true }
+        let names = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+            .queryItems?.map { $0.name.lowercased() } ?? []
+        return names.contains("udid") || names.contains("code")
+    }
+
     static func redeemUnlockCode(unlockURL: URL, udid: String, code: String) async throws {
-        guard var components = URLComponents(url: unlockURL, resolvingAgainstBaseURL: false),
+        guard isRedeemEndpoint(unlockURL) else {
+            throw NSError(domain: "AltStoreSource", code: 0,
+                          userInfo: [NSLocalizedDescriptionKey: "lc.sources.unlock.invalidURL".loc])
+        }
+        // Respect placeholder forms in the JSON-provided URL.
+        var urlString = unlockURL.absoluteString
+        let encodedUDID = udid.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? udid
+        let encodedCode = code.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? code
+        for placeholder in ["{udid}", "{UDID}", "[udid]", "[UDID]", "%UDID%", "$UDID"] {
+            urlString = urlString.replacingOccurrences(of: placeholder, with: encodedUDID)
+        }
+        for placeholder in ["{code}", "{CODE}", "[code]", "[CODE]", "%CODE%", "$CODE"] {
+            urlString = urlString.replacingOccurrences(of: placeholder, with: encodedCode)
+        }
+        guard let resolvedURL = URL(string: urlString),
+              var components = URLComponents(url: resolvedURL, resolvingAgainstBaseURL: false),
               components.host != nil else {
             throw NSError(domain: "AltStoreSource", code: 0,
                           userInfo: [NSLocalizedDescriptionKey: "lc.sources.unlock.invalidURL".loc])
@@ -2000,6 +2028,14 @@ private struct UnlockSourceSheet: View {
         item.source?.payURL ?? item.source?.unlockURL
     }
 
+    /// Redeem endpoint taken from the source JSON's unlockURL, only
+    /// when it actually looks like one (not a bare homepage link).
+    private var redeemURL: URL? {
+        guard let unlockURL = item.source?.unlockURL,
+              AltStoreSourceLoader.isRedeemEndpoint(unlockURL) else { return nil }
+        return unlockURL
+    }
+
     var body: some View {
         NavigationView {
             Form {
@@ -2012,9 +2048,11 @@ private struct UnlockSourceSheet: View {
                     TextField("lc.sources.deviceUDID".loc, text: $deviceUDID)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
-                    TextField("lc.sources.unlockCode".loc, text: $code)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
+                    if redeemURL != nil {
+                        TextField("lc.sources.unlockCode".loc, text: $code)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                    }
                 }
                 Section {
                     if let getCodeURL {
@@ -2022,19 +2060,20 @@ private struct UnlockSourceSheet: View {
                             UIApplication.shared.open(getCodeURL)
                         }
                     }
-                    Button {
-                        redeem()
-                    } label: {
-                        if isRedeeming {
-                            ProgressView()
-                        } else {
-                            Text("lc.sources.unlock".loc)
+                    if redeemURL != nil {
+                        Button {
+                            redeem()
+                        } label: {
+                            if isRedeeming {
+                                ProgressView()
+                            } else {
+                                Text("lc.sources.unlock".loc)
+                            }
                         }
+                        .disabled(isRedeeming
+                                  || deviceUDID.trimmingCharacters(in: .whitespaces).isEmpty
+                                  || code.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
-                    .disabled(isRedeeming
-                              || deviceUDID.trimmingCharacters(in: .whitespaces).isEmpty
-                              || code.trimmingCharacters(in: .whitespaces).isEmpty
-                              || item.source?.unlockURL == nil)
                     if !savedCode.isEmpty {
                         Button("lc.sources.clearUnlockCode".loc, role: .destructive) {
                             code = ""
@@ -2063,7 +2102,7 @@ private struct UnlockSourceSheet: View {
     }
 
     private func redeem() {
-        guard let unlockURL = item.source?.unlockURL else { return }
+        guard let unlockURL = redeemURL else { return }
         let udid = deviceUDID.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
         isRedeeming = true
