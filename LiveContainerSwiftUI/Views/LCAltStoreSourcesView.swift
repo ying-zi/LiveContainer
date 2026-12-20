@@ -617,10 +617,12 @@ enum AltStoreSourceLoader {
         }
 
         let fallbackTint = string(in: root, keys: ["tintColor", "color"])
+        // ESign-style sources put the unlock/purchase page at the top level.
+        let sourceUnlockURL = url(string(in: root, keys: ["unlockURL", "unlockUrl", "payURL", "payUrl"]), baseURL: baseURL)
         var orderedKeys: [String] = []
         var grouped: [String: AltStoreSourceApp] = [:]
         for rawApp in rawApps {
-            guard let app = buildApp(rawApp, baseURL: baseURL, fallbackTint: fallbackTint) else { continue }
+            guard let app = buildApp(rawApp, baseURL: baseURL, fallbackTint: fallbackTint, unlockURL: sourceUnlockURL) else { continue }
             // ESign-style sources repeat one app per version. Merge those rows;
             // variants with different names stay separate.
             let key = app.bundleIdentifier.lowercased() + "|" + normalizedAppName(app.name)
@@ -653,15 +655,15 @@ enum AltStoreSourceLoader {
         )
     }
 
-    private static func buildApp(_ raw: JSONObject, baseURL: URL, fallbackTint: String?) -> AltStoreSourceApp? {
+    private static func buildApp(_ raw: JSONObject, baseURL: URL, fallbackTint: String?, unlockURL: URL?) -> AltStoreSourceApp? {
         guard let name = string(in: raw, keys: ["name", "title", "appName", "app_name"]) else { return nil }
         let bundleIdentifier = string(in: raw, keys: ["bundleIdentifier", "bundleId", "bundleID", "bundle_id", "packageName"])
             ?? "unknown.\(slug(name))"
         var versions: [AltStoreSourceAppVersion] = []
         if let nested = raw["versions"] as? [Any] {
-            versions = nested.compactMap { ($0 as? JSONObject).flatMap { buildVersion($0, baseURL: baseURL, fallback: raw) } }
+            versions = nested.compactMap { ($0 as? JSONObject).flatMap { buildVersion($0, baseURL: baseURL, fallback: raw, unlockURL: unlockURL) } }
         }
-        if versions.isEmpty, let flat = buildVersion(raw, baseURL: baseURL, fallback: raw) {
+        if versions.isEmpty, let flat = buildVersion(raw, baseURL: baseURL, fallback: raw, unlockURL: unlockURL) {
             versions = [flat]
         }
         guard !versions.isEmpty else { return nil }
@@ -681,9 +683,30 @@ enum AltStoreSourceLoader {
         )
     }
 
-    private static func buildVersion(_ raw: JSONObject, baseURL: URL, fallback: JSONObject) -> AltStoreSourceAppVersion? {
-        guard let downloadString = string(in: raw, keys: ["downloadURL", "downloadUrl", "download_url", "ipaUrl", "ipaURL", "ipa_url", "fileURL", "fileUrl", "url"]),
-              let downloadURL = url(downloadString, baseURL: baseURL) else {
+    private static func buildVersion(_ raw: JSONObject, baseURL: URL, fallback: JSONObject, unlockURL: URL?) -> AltStoreSourceAppVersion? {
+        let lockFlag = (bool(in: raw, keys: ["lock", "locked", "isLocked"]) ?? false)
+            || (bool(in: fallback, keys: ["lock", "locked", "isLocked"]) ?? false)
+        let downloadString = string(in: raw, keys: ["downloadURL", "downloadUrl", "download_url", "ipaUrl", "ipaURL", "ipa_url", "fileURL", "fileUrl", "url"])
+        let parsedDownloadURL = downloadString.flatMap { url($0, baseURL: baseURL) }
+        // ESign-style `lock: "1"` only means the entry is gated in the
+        // signing-tool ecosystem. When the source has already authorized
+        // this device (e.g. the request carried a paid UDID) it returns a
+        // real downloadURL alongside lock:"1" — that entry is installable
+        // and must not be blocked. Only an entry with no usable download
+        // link is truly locked; keep it visible (pointing at the source's
+        // unlock/purchase page) so the user sees why it cannot install.
+        let downloadURL: URL
+        let isLocked: Bool
+        if let parsedDownloadURL, isUsableDownloadURL(parsedDownloadURL) {
+            downloadURL = parsedDownloadURL
+            isLocked = false
+        } else if lockFlag {
+            downloadURL = parsedDownloadURL ?? unlockURL ?? baseURL
+            isLocked = true
+        } else if let parsedDownloadURL {
+            downloadURL = parsedDownloadURL
+            isLocked = false
+        } else {
             return nil
         }
         let version = string(in: raw, keys: ["version", "versionName", "tag", "tagName"]) ?? "未知版本"
@@ -701,12 +724,22 @@ enum AltStoreSourceLoader {
             size: int64(in: raw, keys: ["size", "fileSize", "ipaSize"]),
             minimumOSVersion: string(in: raw, keys: ["minimumOSVersion", "minOSVersion", "minimumVersion"]),
             sha256: sha,
-            isLocked: (bool(in: raw, keys: ["lock", "locked", "isLocked"]) ?? false)
-                || (bool(in: fallback, keys: ["lock", "locked", "isLocked"]) ?? false),
+            isLocked: isLocked,
             isLanZouCloud: (bool(in: raw, keys: ["isLanZouCloud", "lanzou", "isLanzou"]) ?? false)
                 || (bool(in: fallback, keys: ["isLanZouCloud", "lanzou", "isLanzou"]) ?? false),
             isPrerelease: bool(in: raw, keys: ["prerelease", "beta", "isBeta"]) ?? false
         )
+    }
+
+    /// A download link that can be handed to the installer as-is:
+    /// http(s), not a .deb/.dylib/.plist payload, not a cloud-drive host.
+    private static func isUsableDownloadURL(_ downloadURL: URL) -> Bool {
+        let scheme = downloadURL.scheme?.lowercased() ?? ""
+        guard scheme == "http" || scheme == "https" else { return false }
+        if ["deb", "dylib", "plist"].contains(downloadURL.pathExtension.lowercased()) { return false }
+        let host = downloadURL.host?.lowercased() ?? ""
+        let blockedHosts = ["lanzou", "lanzoui", "lanzoux", "lanzn", "pan.baidu.com", "aliyundrive.com", "alipan.com", "123pan.com", "quark.cn"]
+        return !blockedHosts.contains(where: { host.contains($0) })
     }
 
     private static func merge(_ first: AltStoreSourceApp, _ second: AltStoreSourceApp) -> AltStoreSourceApp {
