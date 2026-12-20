@@ -16,6 +16,59 @@
 #include <time.h>
 #include <unistd.h>
 
+
+// ---------- 面板文案取词（兜底） ----------
+// 正常经主 App 语言文件取词，语言跟随主 App。取词失败（结果仍是 key 或为空）时
+// 回退到内置中英文原文，任何情况下不把 key 显示给用户。
+// LiveProcess 扩展进程里 lcMainBundle 指向 .appex，向上两级才是主 App 包。
+static NSBundle *LCPanelMainAppBundle(void) {
+    NSBundle *bundle = NSUserDefaults.lcMainBundle;
+    NSString *path = bundle.bundlePath;
+    if ([path.pathExtension isEqualToString:@"appex"]) {
+        NSBundle *appBundle = [NSBundle bundleWithPath:
+            path.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent];
+        if (appBundle) return appBundle;
+    }
+    return bundle;
+}
+
+static NSString *LCTweakPanelLocalized(NSString *key) {
+    NSString *result = key.loc;
+    if (result.length > 0 && ![result isEqualToString:key]) return result;
+    static NSDictionary<NSString *, NSArray<NSString *> *> *fallback;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        fallback = @{
+            @"lc.tweakPanel.title": @[@"插件管理", @"Manage Tweaks"],
+            @"lc.tweakPanel.enableAll": @[@"全部启用", @"Enable All"],
+            @"lc.tweakPanel.disableAll": @[@"全部禁用", @"Disable All"],
+            @"lc.tweakPanel.noTweaks": @[@"无插件", @"No Tweaks"],
+            @"lc.tweakPanel.global": @[@"全局", @"Global"],
+            @"lc.tweakPanel.appSpecific": @[@"专属", @"This App"],
+            @"lc.tweakPanel.crashRecords": @[@"崩溃记录", @"Crash Records"],
+            @"lc.tweakPanel.disableSuspectAfterCrash": @[@"崩溃后禁用可疑插件", @"Disable Suspect Tweak After Crash"],
+            @"lc.tweakPanel.disableAllAfterCrash": @[@"崩溃后禁用全部插件", @"Disable All Tweaks After Crash"],
+            @"lc.tweakPanel.noRecords": @[@"无记录", @"No Records"],
+            @"lc.tweakPanel.details": @[@"详情", @"Details"],
+            @"lc.tweakPanel.autoDisabled %@": @[@"已自动禁用 %@", @"Automatically disabled %@"],
+            @"lc.tweakPanel.autoDisabledAll": @[@"已自动禁用全部插件", @"Automatically disabled all tweaks"],
+            @"lc.tweakPanel.detailTime %@": @[@"时间：%@", @"Time: %@"],
+            @"lc.tweakPanel.detailReason %@": @[@"原因：%@", @"Reason: %@"],
+            @"lc.tweakPanel.detailSuspect %@": @[@"可疑插件：%@", @"Suspect tweak: %@"],
+            @"lc.tweakPanel.detailAction %@": @[@"动作：%@", @"Action: %@"],
+            @"lc.tweakPanel.detailStreak %@ %@": @[@"连续崩溃：总计 %@ 次，可疑插件 %@ 次", @"Consecutive crashes: %@ total, %@ from suspect tweak"],
+            @"lc.tweakPanel.detailFrames": @[@"栈帧：", @"Stack Frames:"],
+            @"lc.common.none": @[@"无", @"None"],
+        };
+    });
+    NSArray<NSString *> *pair = fallback[key];
+    if (!pair) return key;
+    NSString *preferred = LCPanelMainAppBundle().preferredLocalizations.firstObject
+        ?: NSLocale.preferredLanguages.firstObject;
+    BOOL chinese = [preferred hasPrefix:@"zh"];
+    return pair[chinese ? 0 : 1];
+}
+
 // ---------- 插件条目 ----------
 @interface LCTweakEntry : NSObject
 @property (nonatomic, copy) NSString *key;       // global/文件名 或 app/相对路径，唯一
@@ -666,7 +719,7 @@ static const void *kLCGestureAttachedKey = &kLCGestureAttachedKey;
     if (suspectKey.length > 0 && gStreakSuspectCount >= 2 && gCrashDisableSuspect &&
         ![gDisabledKeys containsObject:suspectKey]) {
         [gDisabledKeys addObject:suspectKey];
-        [actions addObject:[NSString stringWithFormat:@"lc.tweakPanel.autoDisabled %@".loc,
+        [actions addObject:[NSString stringWithFormat:LCTweakPanelLocalized(@"lc.tweakPanel.autoDisabled %@"),
                             suspectName.length > 0 ? suspectName : suspectKey]];
     }
     if (gStreakTotal >= 3 && gCrashDisableAll) {
@@ -677,7 +730,7 @@ static const void *kLCGestureAttachedKey = &kLCGestureAttachedKey;
                 added = YES;
             }
         }
-        if (added) [actions addObject:@"lc.tweakPanel.autoDisabledAll".loc];
+        if (added) [actions addObject:LCTweakPanelLocalized(@"lc.tweakPanel.autoDisabledAll")];
     }
 
     NSDictionary *record = @{
@@ -930,7 +983,7 @@ static const void *kLCGestureAttachedKey = &kLCGestureAttachedKey;
 static NSString *LCDateString(NSTimeInterval time) {
     NSDateFormatter *formatter = [NSDateFormatter new];
     // 日期格式跟随主 App 语言/区域（面板语言跟随主 App，不跟随客体）。
-    NSString *language = NSUserDefaults.lcMainBundle.preferredLocalizations.firstObject;
+    NSString *language = LCPanelMainAppBundle().preferredLocalizations.firstObject;
     formatter.locale = language.length > 0
         ? [NSLocale localeWithLocaleIdentifier:language]
         : NSLocale.currentLocale;
@@ -954,7 +1007,7 @@ static NSString *LCDateString(NSTimeInterval time) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"lc.tweakPanel.title".loc;
+    self.title = LCTweakPanelLocalized(@"lc.tweakPanel.title");
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
     // 上：插件列表区限高、内部滚动；下：全部启停+崩溃自愈固定可见，不被顶出屏幕。
     _pluginTable = [[UITableView alloc] initWithFrame:CGRectZero
@@ -1131,7 +1184,7 @@ static NSString *LCDateString(NSTimeInterval time) {
             UITableViewCell *cell = [self layoutCellInTable:tableView identifier:@"empty"
                                                           showGrip:NO showTag:NO showSwitch:NO];
             UILabel *name = [cell.contentView viewWithTag:102];
-            name.text = @"lc.tweakPanel.noTweaks".loc;
+            name.text = LCTweakPanelLocalized(@"lc.tweakPanel.noTweaks");
             name.textColor = UIColor.secondaryLabelColor;
             return cell;
         }
@@ -1143,7 +1196,7 @@ static NSString *LCDateString(NSTimeInterval time) {
         name.textColor = entry.fileDisabled ? UIColor.secondaryLabelColor
                                             : UIColor.labelColor;
         UILabel *tag = [cell.contentView viewWithTag:103];
-        tag.text = entry.isGlobal ? @"lc.tweakPanel.global".loc : @"lc.tweakPanel.appSpecific".loc;
+        tag.text = entry.isGlobal ? LCTweakPanelLocalized(@"lc.tweakPanel.global") : LCTweakPanelLocalized(@"lc.tweakPanel.appSpecific");
         UISwitch *toggle = [cell.contentView viewWithTag:104];
         toggle.on = [LCTweakPanel entryEnabled:entry];
         toggle.enabled = !entry.fileDisabled;
@@ -1157,7 +1210,7 @@ static NSString *LCDateString(NSTimeInterval time) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1
                                           reuseIdentifier:@"recordRow"];
         }
-        cell.textLabel.text = @"lc.tweakPanel.crashRecords".loc;
+        cell.textLabel.text = LCTweakPanelLocalized(@"lc.tweakPanel.crashRecords");
         cell.detailTextLabel.text = [NSString stringWithFormat:@"%lu",
                                      (unsigned long)LCTweakPanel.crashRecords.count];
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -1167,8 +1220,8 @@ static NSString *LCDateString(NSTimeInterval time) {
     UITableViewCell *cell = [self layoutCellInTable:tableView identifier:@"crashSwitch"
                                                   showGrip:NO showTag:NO showSwitch:YES];
     UILabel *name = [cell.contentView viewWithTag:102];
-    name.text = indexPath.row == 0 ? @"lc.tweakPanel.disableSuspectAfterCrash".loc
-                                   : @"lc.tweakPanel.disableAllAfterCrash".loc;
+    name.text = indexPath.row == 0 ? LCTweakPanelLocalized(@"lc.tweakPanel.disableSuspectAfterCrash")
+                                   : LCTweakPanelLocalized(@"lc.tweakPanel.disableAllAfterCrash");
     name.textColor = UIColor.labelColor;
     UISwitch *toggle = [cell.contentView viewWithTag:104];
     toggle.enabled = YES;
@@ -1281,8 +1334,8 @@ static NSString *LCDateString(NSTimeInterval time) {
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     cell.backgroundColor = UIColor.clearColor;
 
-    UIButton *enable = [self batchButtonWithTitle:@"lc.tweakPanel.enableAll".loc action:@selector(enableAllTapped)];
-    UIButton *disable = [self batchButtonWithTitle:@"lc.tweakPanel.disableAll".loc action:@selector(disableAllTapped)];
+    UIButton *enable = [self batchButtonWithTitle:LCTweakPanelLocalized(@"lc.tweakPanel.enableAll") action:@selector(enableAllTapped)];
+    UIButton *disable = [self batchButtonWithTitle:LCTweakPanelLocalized(@"lc.tweakPanel.disableAll") action:@selector(disableAllTapped)];
     UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[enable, disable]];
     stack.axis = UILayoutConstraintAxisHorizontal;
     stack.distribution = UIStackViewDistributionFillEqually;
@@ -1357,7 +1410,7 @@ static NSString *LCDateString(NSTimeInterval time) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"lc.tweakPanel.crashRecords".loc;
+    self.title = LCTweakPanelLocalized(@"lc.tweakPanel.crashRecords");
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
@@ -1381,7 +1434,7 @@ static NSString *LCDateString(NSTimeInterval time) {
     }
     NSArray<NSDictionary *> *records = LCTweakPanel.crashRecords;
     if (records.count == 0) {
-        cell.textLabel.text = @"lc.tweakPanel.noRecords".loc;
+        cell.textLabel.text = LCTweakPanelLocalized(@"lc.tweakPanel.noRecords");
         cell.textLabel.textColor = UIColor.secondaryLabelColor;
         cell.detailTextLabel.text = nil;
         cell.accessoryType = UITableViewCellAccessoryNone;
@@ -1418,25 +1471,25 @@ static NSString *LCDateString(NSTimeInterval time) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"lc.tweakPanel.details".loc;
+    self.title = LCTweakPanelLocalized(@"lc.tweakPanel.details");
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
     NSDictionary *record = self.record ?: @{};
     NSString *suspect = record[@"suspectName"];
     NSString *action = record[@"action"];
     NSMutableString *text = [NSMutableString string];
-    [text appendFormat:@"%@\n", [NSString stringWithFormat:@"lc.tweakPanel.detailTime %@".loc,
+    [text appendFormat:@"%@\n", [NSString stringWithFormat:LCTweakPanelLocalized(@"lc.tweakPanel.detailTime %@"),
         LCDateString([record[@"time"] doubleValue])]];
-    [text appendFormat:@"%@\n", [NSString stringWithFormat:@"lc.tweakPanel.detailReason %@".loc,
+    [text appendFormat:@"%@\n", [NSString stringWithFormat:LCTweakPanelLocalized(@"lc.tweakPanel.detailReason %@"),
         record[@"reason"] ?: @""]];
-    [text appendFormat:@"%@\n", [NSString stringWithFormat:@"lc.tweakPanel.detailSuspect %@".loc,
-        suspect.length > 0 ? suspect : @"lc.common.none".loc]];
-    [text appendFormat:@"%@\n", [NSString stringWithFormat:@"lc.tweakPanel.detailAction %@".loc,
-        action.length > 0 ? action : @"lc.common.none".loc]];
-    [text appendFormat:@"%@\n", [NSString stringWithFormat:@"lc.tweakPanel.detailStreak %@ %@".loc,
+    [text appendFormat:@"%@\n", [NSString stringWithFormat:LCTweakPanelLocalized(@"lc.tweakPanel.detailSuspect %@"),
+        suspect.length > 0 ? suspect : LCTweakPanelLocalized(@"lc.common.none")]];
+    [text appendFormat:@"%@\n", [NSString stringWithFormat:LCTweakPanelLocalized(@"lc.tweakPanel.detailAction %@"),
+        action.length > 0 ? action : LCTweakPanelLocalized(@"lc.common.none")]];
+    [text appendFormat:@"%@\n", [NSString stringWithFormat:LCTweakPanelLocalized(@"lc.tweakPanel.detailStreak %@ %@"),
         record[@"streakTotal"] ?: @0, record[@"streakSuspectCount"] ?: @0]];
     NSArray<NSString *> *frames = record[@"frames"];
     if ([frames isKindOfClass:NSArray.class] && frames.count > 0) {
-        [text appendFormat:@"\n%@\n", @"lc.tweakPanel.detailFrames".loc];
+        [text appendFormat:@"\n%@\n", LCTweakPanelLocalized(@"lc.tweakPanel.detailFrames")];
         for (NSString *frame in frames) [text appendFormat:@"%@\n", frame];
     }
     UITextView *textView = [UITextView new];
