@@ -3,6 +3,7 @@
 #include <dlfcn.h>
 #include <objc/runtime.h>
 #import "../LiveContainer/utils.h"
+#import "LCTweakPanel.h"
 
 static NSString *loadTweakAtURL(NSURL *url) {
     NSString *tweakPath = url.path;
@@ -24,6 +25,8 @@ static NSString *loadTweakAtURL(NSURL *url) {
     const char *error = dlerror();
     if (handle) {
         NSLog(@"Loaded tweak %@", tweak);
+        // 刷新崩溃栈镜像表，后续插件崩溃时能识别可疑插件。
+        [LCTweakPanel refreshCrashImageTable];
         return nil;
     } else if (error) {
         NSLog(@"Error: %s", error);
@@ -47,6 +50,8 @@ static void loadTweaksRecursively(NSURL *folderURL, NSMutableArray *errors) {
         // a .framework is a directory but loads as a single tweak
         if (isDirectory.boolValue && ![name hasSuffix:@".framework"]) {
             loadTweaksRecursively(fileURL, errors);
+        } else if ([LCTweakPanel shouldSkipTweakAtURL:fileURL]) {
+            NSLog(@"Skipping panel-disabled tweak %@", name);
         } else {
             NSString *error = loadTweakAtURL(fileURL);
             if (error) {
@@ -79,6 +84,10 @@ static void showDlerrAlert(NSString *error) {
  __attribute__((constructor))
 static void TweakLoaderConstructor() {
     const char *tweakFolderC = getenv("LC_GLOBAL_TWEAKS_FOLDER");
+    if (!tweakFolderC) {
+        // 非客体注入环境，不做任何事（原代码此处 @() 会直接崩）。
+        return;
+    }
     NSString *globalTweakFolder = @(tweakFolderC);
     unsetenv("LC_GLOBAL_TWEAKS_FOLDER");
     
@@ -92,8 +101,15 @@ static void TweakLoaderConstructor() {
     
     NSArray<NSURL *> *globalTweaks = [NSFileManager.defaultManager contentsOfDirectoryAtURL:[NSURL fileURLWithPath:globalTweakFolder]
     includingPropertiesForKeys:@[] options:0 error:nil];
-    NSString *tweakFolderName = NSUserDefaults.guestAppInfo[@"LCTweakFolder"];
-    
+    id tweakFolderValue = NSUserDefaults.guestAppInfo[@"LCTweakFolder"];
+    NSString *tweakFolderName = [tweakFolderValue isKindOfClass:NSString.class]
+        ? tweakFolderValue : nil;
+
+    // 面板/崩溃自愈先行：处置上次崩溃的自动禁用要作用于本次加载，
+    // 且无插件时面板与崩溃记录也要可用，故放在 nothing-to-load 之前。
+    [LCTweakPanel prepareWithGlobalFolder:globalTweakFolder
+                        tweakFolderName:tweakFolderName];
+
     if([globalTweaks count] <= 1 && tweakFolderName.length == 0) {
         // nothing to load
         return;
@@ -113,31 +129,56 @@ static void TweakLoaderConstructor() {
     if (substrateError) {
         [errors addObject:@(substrateError)];
     }
+    // 预载短名符号链接（同一文件，不产生双实例）：插件依赖改写为
+    // @rpath/CydiaSubstrate.framework/CydiaSubstrate 时按已加载镜像的
+    // install name 命中；短槽位回退的 @rpath/libsubstrate.dylib 也先登记，
+    // 不依赖客体 rpath 能否解析到 LC 包 Frameworks。
+    char substrateShortPath[PATH_MAX];
+    snprintf(substrateShortPath, sizeof(substrateShortPath), "%s/Frameworks/libsubstrate.dylib", lcMainBundlePath);
+    dlopen(substrateShortPath, RTLD_LAZY | RTLD_GLOBAL);
+    (void)dlerror();
 
-    // Load global tweaks
-    NSLog(@"Loading tweaks from the global folder");
+    NSArray<NSURL *> *orderedTweaks = [LCTweakPanel orderedTweakURLsIfConfigured];
+    if (orderedTweaks) {
+        // 有排序配置：全局+专属按统一混排顺序加载（已过滤禁用项）。
+        NSLog(@"Loading tweaks in panel order");
+        for (NSURL *fileURL in orderedTweaks) {
+            NSString *error = loadTweakAtURL(fileURL);
+            if (error) {
+                [errors addObject:error];
+            }
+        }
+    } else {
+        // 无排序配置：原有遍历不变，仅多一层面板禁用判断。
+        // Load global tweaks
+        NSLog(@"Loading tweaks from the global folder");
 
-    for (NSURL *fileURL in globalTweaks) {
-        NSString *name = fileURL.lastPathComponent;
-        if ([name isEqualToString:@"TweakLoader.dylib"]) {
-            // skip loading myself
-            continue;
+        for (NSURL *fileURL in globalTweaks) {
+            NSString *name = fileURL.lastPathComponent;
+            if ([name isEqualToString:@"TweakLoader.dylib"]) {
+                // skip loading myself
+                continue;
+            }
+            if ([name hasSuffix:@".disabled"]) {
+                NSLog(@"Skipping disabled global tweak %@", name);
+                continue;
+            }
+            if ([LCTweakPanel shouldSkipTweakAtURL:fileURL]) {
+                NSLog(@"Skipping panel-disabled global tweak %@", name);
+                continue;
+            }
+            NSString *error = loadTweakAtURL(fileURL);
+            if (error) {
+                [errors addObject:error];
+            }
         }
-        if ([name hasSuffix:@".disabled"]) {
-            NSLog(@"Skipping disabled global tweak %@", name);
-            continue;
-        }
-        NSString *error = loadTweakAtURL(fileURL);
-        if (error) {
-            [errors addObject:error];
-        }
-    }
 
-    // Load selected tweak folder, recursively
-    if (tweakFolderName.length > 0) {
-        NSLog(@"Loading tweaks from the selected folder");
-        NSString *tweakFolder = [globalTweakFolder stringByAppendingPathComponent:tweakFolderName];
-        loadTweaksRecursively([NSURL fileURLWithPath:tweakFolder], errors);
+        // Load selected tweak folder, recursively
+        if (tweakFolderName.length > 0) {
+            NSLog(@"Loading tweaks from the selected folder");
+            NSString *tweakFolder = [globalTweakFolder stringByAppendingPathComponent:tweakFolderName];
+            loadTweaksRecursively([NSURL fileURLWithPath:tweakFolder], errors);
+        }
     }
 
     if (errors.count > 0) {
