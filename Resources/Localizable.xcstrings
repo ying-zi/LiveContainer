@@ -31633,6 +31633,23 @@
         }
       }
     },
+    "lc.tweakPanel.back" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Back"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "返回"
+          }
+        }
+      }
+    },
     "lc.tweakPanel.crashRecords" : {
       "extractionState" : "manual",
       "localizations" : {

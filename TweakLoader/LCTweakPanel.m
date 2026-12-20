@@ -59,6 +59,7 @@ static NSString *LCTweakPanelLocalized(NSString *key) {
             @"lc.tweakPanel.detailStreak %@ %@": @[@"连续崩溃：总计 %@ 次，可疑插件 %@ 次", @"Consecutive crashes: %@ total, %@ from suspect tweak"],
             @"lc.tweakPanel.detailFrames": @[@"栈帧：", @"Stack Frames:"],
             @"lc.common.none": @[@"无", @"None"],
+            @"lc.tweakPanel.back": @[@"返回", @"Back"],
             @"lc.tweakPanel.exportCrashLog": @[@"导出崩溃日志", @"Export Crash Log"],
             @"lc.tweakPanel.exportApp %@": @[@"App：%@", @"App: %@"],
             @"lc.tweakPanel.exportBundleID %@": @[@"Bundle ID：%@", @"Bundle ID: %@"],
@@ -1621,6 +1622,17 @@ static UIBarButtonItem *LCCrashLogShareItem(id target, SEL action) {
     return item;
 }
 
+// 二级页左上返回：纯图标，不带上一级标题文字。整卡内容切换，
+// 卡片高度形态不变，返回切回主面板内容。
+static UIBarButtonItem *LCCrashLogBackItem(id target, SEL action) {
+    UIBarButtonItem *item = [[UIBarButtonItem alloc]
+        initWithImage:[UIImage systemImageNamed:@"chevron.left"]
+                style:UIBarButtonItemStylePlain
+               target:target action:action];
+    item.accessibilityLabel = LCTweakPanelLocalized(@"lc.tweakPanel.back");
+    return item;
+}
+
 @implementation LCrashRecordsViewController
 
 - (void)viewDidLoad {
@@ -1628,10 +1640,16 @@ static UIBarButtonItem *LCCrashLogShareItem(id target, SEL action) {
     self.title = LCTweakPanelLocalized(@"lc.tweakPanel.crashRecords");
     self.navigationItem.rightBarButtonItem =
         LCCrashLogShareItem(self, @selector(shareCrashLog:));
+    self.navigationItem.leftBarButtonItem =
+        LCCrashLogBackItem(self, @selector(backTapped));
 }
 
 - (void)shareCrashLog:(UIBarButtonItem *)item {
     LCPresentCrashLogShare(self, item);
+}
+
+- (void)backTapped {
+    [self.navigationController popViewControllerAnimated:YES];
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
@@ -1695,6 +1713,8 @@ static UIBarButtonItem *LCCrashLogShareItem(id target, SEL action) {
     self.title = LCTweakPanelLocalized(@"lc.tweakPanel.details");
     self.navigationItem.rightBarButtonItem =
         LCCrashLogShareItem(self, @selector(shareCrashLog:));
+    self.navigationItem.leftBarButtonItem =
+        LCCrashLogBackItem(self, @selector(backTapped));
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
     NSDictionary *record = self.record ?: @{};
     NSString *suspect = record[@"suspectName"];
@@ -1734,6 +1754,10 @@ static UIBarButtonItem *LCCrashLogShareItem(id target, SEL action) {
 
 - (void)shareCrashLog:(UIBarButtonItem *)item {
     LCPresentCrashLogShare(self, item);
+}
+
+- (void)backTapped {
+    [self.navigationController popViewControllerAnimated:YES];
 }
 
 @end
