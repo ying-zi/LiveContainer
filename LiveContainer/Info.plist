@@ -327,7 +327,8 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
+	<!-- Disabled in the custom build: with document-browser support the Files app lists LiveContainer only under Locations instead of creating its folder under On My iPhone. UIFileSharingEnabled + LSSupportsOpeningDocumentsInPlace above keep Documents shared and open-in-place working. -->
 	<key>UISupportsDocumentBrowser</key>
-	<true/>
+	<false/>
 </dict>
 </plist>

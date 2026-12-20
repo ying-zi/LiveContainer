@@ -38,6 +38,34 @@ struct LCPath {
     public static let lcGroupAppGroupPath = lcGroupDocPath.appendingPathComponent("Data/AppGroup")
     public static let lcGroupTweakPath = lcGroupDocPath.appendingPathComponent("Tweaks")
     
+    /// Make sure the private Documents folder is visible in the Files app.
+    /// iOS may not surface an app folder whose Documents contains only
+    /// empty directories, so besides creating the standard folders we
+    /// drop a small readme file at the root. Data stored in the App
+    /// Group shared container never shows in Files; the readme explains
+    /// how to move it into this private container.
+    public static func ensurePrivateDocumentPaths() {
+        let fm = FileManager()
+        for path in [bundlePath, dataPath, appGroupPath, tweakPath] {
+            try? fm.createDirectory(at: path, withIntermediateDirectories: true)
+        }
+        let readmeURL = docPath.appendingPathComponent("LiveContainer 数据说明.txt")
+        guard !fm.fileExists(atPath: readmeURL.path) else { return }
+        let readme = """
+        这里是 LiveContainer 的私有数据目录，可以在「文件」App 里直接查看和管理。
+
+        Applications：已安装的 App
+        Data/Application：每个 App 的数据容器
+        Data/AppGroup：App Group 数据
+        Tweaks：插件
+
+        注意：存放在共享容器（App Group）里的 App 和数据不会出现在「文件」App 里。
+        如需在这里看到它们，请到 LiveContainer 设置 → 数据管理，把共享容器里的数据移到私有容器。
+        新安装的 App 和新建的数据容器默认存放在这个私有目录。
+        """
+        try? readme.write(to: readmeURL, atomically: true, encoding: .utf8)
+    }
+
     public static func ensureAppGroupPaths() throws {
         let fm = FileManager()
         if !fm.fileExists(atPath: LCPath.lcGroupBundlePath.path) {
@@ -54,6 +82,7 @@ struct LCPath {
 
 class SharedModel: ObservableObject {
     @Published var selectedTab: LCTabIdentifier = .apps
+    @Published var showSettings = false
     @Published var deepLink: URL?
     
     @Published var isHiddenAppUnlocked = false

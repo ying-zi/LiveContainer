@@ -11,6 +11,9 @@ struct LiveContainerSwiftUIApp : SwiftUI.App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     
     init() {
+        // Ensure the private Documents folder shows up in the Files app
+        // even before anything is installed into it.
+        LCPath.ensurePrivateDocumentPaths()
         let fm = FileManager()
         var tempApps: [LCAppModel] = []
         var tempArm32EmuApps: [LCAppModel] = []
