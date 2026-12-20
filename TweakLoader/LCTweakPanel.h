@@ -9,7 +9,8 @@ NS_ASSUME_NONNULL_BEGIN
 // constructor 早期调用：读配置、扫描插件、处理上次崩溃、装崩溃处理与手势。
 // 必须在加载任何插件之前调用，自动禁用才能作用于本次启动。
 + (void)prepareWithGlobalFolder:(NSString *)globalFolder
-              tweakFolderName:(nullable NSString *)tweakFolderName;
+              tweakFolderName:(nullable NSString *)tweakFolderName
+                       mainOnly:(BOOL)mainOnly;
 
 // 有排序配置时返回按统一顺序排好、已过滤禁用项的待加载 URL；
 // 无排序配置返回 nil，调用方走原有遍历（零变化）。

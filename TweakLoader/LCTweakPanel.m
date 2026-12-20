@@ -45,7 +45,8 @@
 + (void)scanAppFolder:(NSURL *)folderURL relativePrefix:(NSString *)prefix
               entries:(NSMutableArray<LCTweakEntry *> *)entries;
 + (void)scanEntriesWithGlobalFolder:(NSString *)globalFolder
-                  tweakFolderName:(NSString *)tweakFolderName;
+                  tweakFolderName:(NSString *)tweakFolderName
+                         mainOnly:(BOOL)mainOnly;
 + (void)rebuildDisplayEntries;
 + (void)processPendingCrash;
 + (void)installCrashHandlers;
@@ -280,7 +281,8 @@ static const void *kLCGestureAttachedKey = &kLCGestureAttachedKey;
 }
 
 + (void)prepareWithGlobalFolder:(NSString *)globalFolder
-              tweakFolderName:(NSString *)tweakFolderName {
+              tweakFolderName:(NSString *)tweakFolderName
+                       mainOnly:(BOOL)mainOnly {
     if (gPrepared) return;
     gPrepared = YES;
 
@@ -293,7 +295,7 @@ static const void *kLCGestureAttachedKey = &kLCGestureAttachedKey;
     gPendingPath = [library stringByAppendingPathComponent:@"LCTweakCrash.pending"];
 
     [self loadConfig];
-    [self scanEntriesWithGlobalFolder:globalFolder tweakFolderName:tweakFolderName];
+    [self scanEntriesWithGlobalFolder:globalFolder tweakFolderName:tweakFolderName mainOnly:mainOnly];
     [self rebuildDisplayEntries];
     // 先处置上次崩溃（可能自动禁用插件），再打开 pending 供本次写入。
     [self processPendingCrash];
@@ -454,10 +456,12 @@ static const void *kLCGestureAttachedKey = &kLCGestureAttachedKey;
 }
 
 + (void)scanEntriesWithGlobalFolder:(NSString *)globalFolder
-                  tweakFolderName:(NSString *)tweakFolderName {
+                  tweakFolderName:(NSString *)tweakFolderName
+                         mainOnly:(BOOL)mainOnly {
     NSMutableArray<LCTweakEntry *> *entries = [NSMutableArray array];
     if (globalFolder.length > 0) {
-        NSArray<NSURL *> *items = [NSFileManager.defaultManager
+        // 主进程只扫 Livecontainer 专属文件夹，不把全局模块灌进主 App。
+        NSArray<NSURL *> *items = mainOnly ? @[] : [NSFileManager.defaultManager
             contentsOfDirectoryAtURL:[NSURL fileURLWithPath:globalFolder]
             includingPropertiesForKeys:@[] options:0 error:nil];
         for (NSURL *fileURL in items) {

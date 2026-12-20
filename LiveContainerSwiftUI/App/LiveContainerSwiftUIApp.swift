@@ -105,8 +105,6 @@ struct LiveContainerSwiftUIApp : SwiftUI.App {
                     continue
                 }
                 let folderName = tweakDir.hasSuffix(".disabled") ? String(tweakDir.dropLast(".disabled".count)) : tweakDir
-                // 主 App 专属保留文件夹不进客体专属文件夹候选，避免客体误选加载。
-                if folderName.caseInsensitiveCompare(LCPath.mainAppTweakFolderName) == .orderedSame { continue }
                 tempTweakFolderNames.append(folderName)
             }
         } catch {
