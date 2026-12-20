@@ -994,9 +994,9 @@ static NSString *LCDateString(NSTimeInterval time) {
 
 @implementation LCTweakPanelViewController {
     BOOL _changed;
+    UIView *_pluginCard;
     UITableView *_pluginTable;
     UITableView *_bottomTable;
-    NSLayoutConstraint *_pluginHeight;
     NSLayoutConstraint *_bottomHeight;
     UIView *_dragSnapshot;
     NSIndexPath *_dragIndexPath;
@@ -1009,27 +1009,40 @@ static NSString *LCDateString(NSTimeInterval time) {
     [super viewDidLoad];
     self.title = LCTweakPanelLocalized(@"lc.tweakPanel.title");
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
-    // 上：插件列表区限高、内部滚动；下：全部启停+崩溃自愈固定可见，不被顶出屏幕。
+    // 布局定版：下部（全部启停+崩溃自愈）固定高度贴底，上部剩余空间
+    // 全部给插件列表卡片。卡片撑满剩余高度不随内容收缩，插件少时
+    // 空白留在卡片内，插件多时卡片内滚动。
+    _pluginCard = [UIView new];
+    _pluginCard.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+    _pluginCard.layer.cornerRadius = 12;
+    _pluginCard.clipsToBounds = YES;
+    _pluginCard.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:_pluginCard];
     _pluginTable = [[UITableView alloc] initWithFrame:CGRectZero
-                                                style:UITableViewStyleInsetGrouped];
+                                                style:UITableViewStylePlain];
+    _pluginTable.backgroundColor = UIColor.clearColor;
+    _pluginTable.separatorInset = UIEdgeInsetsMake(0, 60, 0, 0);
     _bottomTable = [[UITableView alloc] initWithFrame:CGRectZero
                                                 style:UITableViewStyleInsetGrouped];
     for (UITableView *table in @[_pluginTable, _bottomTable]) {
         table.dataSource = self;
         table.delegate = self;
         table.translatesAutoresizingMaskIntoConstraints = NO;
-        [self.view addSubview:table];
     }
+    [_pluginCard addSubview:_pluginTable];
+    [self.view addSubview:_bottomTable];
     _bottomTable.scrollEnabled = NO;
-    _pluginHeight = [_pluginTable.heightAnchor constraintEqualToConstant:200];
     _bottomHeight = [_bottomTable.heightAnchor constraintEqualToConstant:260];
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
-        [_pluginTable.topAnchor constraintEqualToAnchor:safe.topAnchor],
-        [_pluginTable.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
-        [_pluginTable.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-        _pluginHeight,
-        [_bottomTable.topAnchor constraintGreaterThanOrEqualToAnchor:_pluginTable.bottomAnchor],
+        [_pluginCard.topAnchor constraintEqualToAnchor:safe.topAnchor constant:16],
+        [_pluginCard.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16],
+        [_pluginCard.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16],
+        [_pluginCard.bottomAnchor constraintEqualToAnchor:_bottomTable.topAnchor],
+        [_pluginTable.topAnchor constraintEqualToAnchor:_pluginCard.topAnchor],
+        [_pluginTable.leadingAnchor constraintEqualToAnchor:_pluginCard.leadingAnchor],
+        [_pluginTable.trailingAnchor constraintEqualToAnchor:_pluginCard.trailingAnchor],
+        [_pluginTable.bottomAnchor constraintEqualToAnchor:_pluginCard.bottomAnchor],
         [_bottomTable.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
         [_bottomTable.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
         [_bottomTable.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
@@ -1050,18 +1063,18 @@ static NSString *LCDateString(NSTimeInterval time) {
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
-    [_pluginTable layoutIfNeeded];
     [_bottomTable layoutIfNeeded];
-    CGFloat bottomH = _bottomTable.contentSize.height;
+    // 下部按内容固定高度；横屏等可用高度不足时封顶并允许其内部滚动，
+    // 给插件列表卡片至少留 120 高，底部区不被顶出屏幕。
+    CGFloat safeH = self.view.safeAreaLayoutGuide.layoutFrame.size.height;
+    CGFloat contentH = _bottomTable.contentSize.height;
+    CGFloat maxBottomH = MAX(safeH - 16 - 120, 0);
+    CGFloat bottomH = MIN(contentH, maxBottomH);
+    _bottomTable.scrollEnabled = contentH > bottomH + 1;
     if (bottomH > 0 && fabs(_bottomHeight.constant - bottomH) > 1) {
         _bottomHeight.constant = bottomH;
     }
-    // 列表区最高占可用高度的剩余部分，超出内部滚动；插件少时按内容收高。
-    CGFloat available = self.view.safeAreaLayoutGuide.layoutFrame.size.height - bottomH;
-    CGFloat desired = MIN(_pluginTable.contentSize.height, MAX(available, 120));
-    if (desired > 0 && fabs(_pluginHeight.constant - desired) > 1) {
-        _pluginHeight.constant = desired;
-    }
+    // 插件列表卡片高度由约束决定（顶栏下到下部区顶部），不随内容变化。
 }
 
 // 逻辑分区：插件表=0，底部表 0->1（全部启停）、1->2（崩溃自愈）
@@ -1108,6 +1121,9 @@ static NSString *LCDateString(NSTimeInterval time) {
     cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
                                   reuseIdentifier:identifier];
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    // 与卡片底色一致：插件表已改 plain 样式置于撑满的卡片容器内，
+    // 深色模式下 cell 默认底色与卡片不一致会显出色块。
+    cell.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
     UIView *content = cell.contentView;
 
     UILabel *grip = [UILabel new];
