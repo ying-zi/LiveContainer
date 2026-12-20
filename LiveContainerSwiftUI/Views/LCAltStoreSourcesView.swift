@@ -367,12 +367,60 @@ enum AltStoreSourceLoader {
         return nil
     }
 
+    /// Device UDID manually entered on the Sources page (shared storage
+    /// with the existing JIT UDID field). Never read from the device.
+    static var deviceUDID: String {
+        (LCUtils.appGroupUserDefault.string(forKey: "LCDeviceUDID") ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Attach the user-entered UDID to a source/download URL.
+    /// ESign-style sources identify paid devices via `?udid=...`
+    /// (e.g. `source.json?udid=xx`); some use a placeholder instead.
+    /// - Placeholder forms ({udid}, [udid], %UDID%, $UDID) are replaced.
+    /// - An existing udid query item is replaced with the entered value.
+    /// - Otherwise `udid=` is appended only when `appendIfMissing` is
+    ///   true (source requests, and downloads on the source's own host),
+    ///   so the UDID never leaks to unrelated hosts.
+    /// Empty UDID returns the URL untouched.
+    static func applyingDeviceUDID(to url: URL, appendIfMissing: Bool) -> URL {
+        let udid = deviceUDID
+        guard !udid.isEmpty else { return url }
+        let encoded = udid.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? udid
+        var text = url.absoluteString
+        var replacedPlaceholder = false
+        for placeholder in ["{udid}", "{UDID}", "[udid]", "[UDID]", "%UDID%", "$UDID"] {
+            if text.contains(placeholder) {
+                text = text.replacingOccurrences(of: placeholder, with: encoded)
+                replacedPlaceholder = true
+            }
+        }
+        if replacedPlaceholder {
+            return URL(string: text) ?? url
+        }
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return url
+        }
+        var items = components.queryItems ?? []
+        if let index = items.firstIndex(where: { $0.name.lowercased() == "udid" }) {
+            items[index] = URLQueryItem(name: items[index].name, value: udid)
+        } else if appendIfMissing {
+            items.append(URLQueryItem(name: "udid", value: udid))
+        } else {
+            return url
+        }
+        components.queryItems = items
+        return components.url ?? url
+    }
+
     static func load(from url: URL) async throws -> (AltStoreSource, Data) {
         if url.isFileURL {
             let data = try Data(contentsOf: url)
             return (try decode(from: data, baseURL: url), data)
         }
-        let requestURL = githubTarget(from: url)?.apiURL ?? url
+        let isGitHub = githubTarget(from: url) != nil
+        let requestURL = isGitHub ? (githubTarget(from: url)?.apiURL ?? url)
+            : applyingDeviceUDID(to: url, appendIfMissing: true)
         var request = URLRequest(url: requestURL)
         request.setValue("LiveContainer", forHTTPHeaderField: "User-Agent")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -990,7 +1038,7 @@ struct LCSourcesView: View {
                                     isExpanded: expandedSources.contains(item.id),
                                     installedVersions: installedVersions,
                                     onRefresh: { Task { await viewModel.refreshSource(item) } },
-                                    onInstall: { app, version in install(app: app, version: version) },
+                                    onInstall: { app, version in install(app: app, version: version, sourceURL: item.url) },
                                     onRemove: { sourcePendingRemoval = item },
                                     toggleExpanded: { toggleExpansion(for: item.id) }
                                 )
@@ -1165,7 +1213,7 @@ struct LCSourcesView: View {
     }
     
     @MainActor
-    private func install(app: AltStoreSourceApp, version: AltStoreSourceAppVersion?) {
+    private func install(app: AltStoreSourceApp, version: AltStoreSourceAppVersion?, sourceURL: URL) {
         guard let version = version ?? app.latestVersion else {
             errorMessage = "这个版本没有下载地址"
             return
@@ -1183,7 +1231,9 @@ struct LCSourcesView: View {
             }
             return
         }
-        let downloadURL = version.downloadURL
+        let sameHost = version.downloadURL.host?.lowercased() == sourceURL.host?.lowercased()
+        let downloadURL = AltStoreSourceLoader.applyingDeviceUDID(
+            to: version.downloadURL, appendIfMissing: sameHost)
         withAnimation {
             DataManager.shared.model.selectedTab = .apps
         }
@@ -1233,10 +1283,33 @@ private struct ManageSourcesSheet: View {
     @State private var importError: String?
     @State private var sourcePendingRemoval: AltStoreSourcesViewModel.SourceItem?
     @FocusState private var isManualFieldFocused: Bool
+    @AppStorage("LCDeviceUDID", store: LCUtils.appGroupUserDefault) private var deviceUDID: String = ""
+    @State private var initialUDID: String?
     
     var body: some View {
         NavigationView {
             List {
+                Section {
+                    HStack {
+                        Text("lc.sources.deviceUDID".loc)
+                        Spacer()
+                        TextField("UDID", text: $deviceUDID)
+                            .multilineTextAlignment(.trailing)
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                        if !deviceUDID.isEmpty {
+                            Button {
+                                deviceUDID = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("lc.sources.clearUDID".loc)
+                        }
+                    }
+                }
+                
                 Section {
                     if viewModel.sources.isEmpty {
                         Text("还没有软件源，点右上角 + 添加")
@@ -1353,6 +1426,16 @@ private struct ManageSourcesSheet: View {
             Text("确定要删除「\(item.displayName)」吗？")
         }
         .navigationViewStyle(StackNavigationViewStyle())
+        .onAppear {
+            if initialUDID == nil { initialUDID = deviceUDID }
+        }
+        .onDisappear {
+            let trimmed = deviceUDID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed != deviceUDID { deviceUDID = trimmed }
+            if let initialUDID, initialUDID != trimmed {
+                Task { await viewModel.refreshAllSources() }
+            }
+        }
         .fileImporter(isPresented: $isImportingJSON,
                       allowedContentTypes: [.json, .plainText, .data],
                       allowsMultipleSelection: false) { result in

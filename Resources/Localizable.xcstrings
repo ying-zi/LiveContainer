@@ -28970,6 +28970,40 @@
         }
       }
     },
+    "lc.sources.clearUDID" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Clear UDID"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "清除 UDID"
+          }
+        }
+      }
+    },
+    "lc.sources.deviceUDID" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Device UDID"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "设备 UDID"
+          }
+        }
+      }
+    },
     "lc.sources.empty" : {
       "extractionState" : "stale",
       "localizations" : {
