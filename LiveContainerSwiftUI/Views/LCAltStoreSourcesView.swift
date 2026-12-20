@@ -1831,7 +1831,7 @@ private struct LCSourceAppBanner: View {
     
     private var metadataText: String {
         guard let latest = app.latestVersion else {
-            return app.bundleIdentifier
+            return ""
         }
         var parts = [latest.version]
         if let build = latest.buildVersion, !build.isEmpty {
@@ -1840,10 +1840,6 @@ private struct LCSourceAppBanner: View {
         if let size = latest.size, size > 0 {
             parts.append(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
         }
-        if app.versions.count > 1 {
-            parts.append("\(app.versions.count) 个版本")
-        }
-        parts.append(app.bundleIdentifier)
         return parts.joined(separator: " • ")
     }
     
