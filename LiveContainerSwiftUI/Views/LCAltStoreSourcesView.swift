@@ -28,6 +28,11 @@ struct AltStoreSourceAppVersion: Identifiable, Hashable {
     let minimumOSVersion: String?
     let sha256: String?
     let isLocked: Bool
+    /// False for locked/info entries the source lists without a
+    /// download link (e.g. a 联系客服 entry carrying account status
+    /// in its description). Such entries stay visible; their button
+    /// opens the unlock/detail flow instead of installing.
+    let hasDownloadURL: Bool
     let isLanZouCloud: Bool
     let isPrerelease: Bool
 
@@ -41,6 +46,7 @@ struct AltStoreSourceAppVersion: Identifiable, Hashable {
     /// cloud-drive links alongside real IPA direct links.
     var nonInstallableReason: String? {
         if isLocked { return "已锁定" }
+        if !hasDownloadURL { return "lc.sources.view".loc }
         let scheme = downloadURL.scheme?.lowercased() ?? ""
         if scheme != "http" && scheme != "https" {
             return "非直链条目"
@@ -82,6 +88,8 @@ struct AltStoreSource: Identifiable, Hashable {
     let headerURL: URL?
     let tintColor: Color?
     let website: URL?
+    let unlockURL: URL?
+    let payURL: URL?
     let apps: [AltStoreSourceApp]
 }
 
@@ -121,6 +129,7 @@ final class AltStoreSourcesViewModel: ObservableObject {
     @Published var isRefreshingAll = false
     private let defaultsKey = "LCAltStoreSourceURLs"
     private let udidFlagsKey = "LCAltStoreSourceUDIDFlags"
+    private let unlockCodesKey = "LCAltStoreSourceUnlockCodes"
     private let cacheDirectoryName = "AltStoreSourceCache"
     private var hasLoadedSources = false
 
@@ -192,6 +201,21 @@ final class AltStoreSourcesViewModel: ObservableObject {
         sources[index].passUDID = passUDID
         persistSources()
         Task { await refreshSource(url: item.url) }
+    }
+
+    func unlockCode(for item: SourceItem) -> String {
+        let codes = UserDefaults.standard.dictionary(forKey: unlockCodesKey) as? [String: String] ?? [:]
+        return codes[item.url.absoluteString] ?? ""
+    }
+
+    func setUnlockCode(_ code: String, for item: SourceItem) {
+        var codes = UserDefaults.standard.dictionary(forKey: unlockCodesKey) as? [String: String] ?? [:]
+        if code.isEmpty {
+            codes.removeValue(forKey: item.url.absoluteString)
+        } else {
+            codes[item.url.absoluteString] = code
+        }
+        UserDefaults.standard.set(codes, forKey: unlockCodesKey)
     }
 
     func refreshSource(_ item: SourceItem) async {
@@ -436,6 +460,55 @@ enum AltStoreSourceLoader {
         return components.url ?? url
     }
 
+    /// Redeem an unlock code for a locked ESign-style source.
+    /// Protocol (verified against live esign-ecosystem sources):
+    /// GET <unlockURL>?udid=<UDID>&code=<code> answers
+    /// {"code":1,"msg":"…成功…"} / {"code":0,"msg":"解锁码不存在"};
+    /// the code binds the UDID server-side, after which re-fetching
+    /// the source with ?udid= returns entries with downloadURL.
+    /// The code itself is never sent with source/download requests.
+    /// UDID + code only travel over HTTPS (http unlock URLs are
+    /// upgraded to their https variant).
+    static func redeemUnlockCode(unlockURL: URL, udid: String, code: String) async throws {
+        guard var components = URLComponents(url: unlockURL, resolvingAgainstBaseURL: false),
+              components.host != nil else {
+            throw NSError(domain: "AltStoreSource", code: 0,
+                          userInfo: [NSLocalizedDescriptionKey: "lc.sources.unlock.invalidURL".loc])
+        }
+        components.scheme = "https"
+        var items = (components.queryItems ?? []).filter {
+            !["udid", "code"].contains($0.name.lowercased())
+        }
+        items.append(URLQueryItem(name: "udid", value: udid))
+        items.append(URLQueryItem(name: "code", value: code))
+        components.queryItems = items
+        guard let redeemURL = components.url else {
+            throw NSError(domain: "AltStoreSource", code: 0,
+                          userInfo: [NSLocalizedDescriptionKey: "lc.sources.unlock.invalidURL".loc])
+        }
+        var request = URLRequest(url: redeemURL)
+        request.setValue("LiveContainer", forHTTPHeaderField: "User-Agent")
+        let (data, _) = try await URLSession.shared.data(for: request)
+        var message: String?
+        var succeeded = false
+        if let object = try? JSONSerialization.jsonObject(with: data),
+           let dict = object as? [String: Any] {
+            message = (dict["msg"] as? String) ?? (dict["message"] as? String)
+            if let codeValue = dict["code"] as? NSNumber {
+                succeeded = codeValue.intValue == 1
+            } else if let codeValue = dict["code"] as? String {
+                succeeded = codeValue == "1" || codeValue.lowercased() == "true"
+            }
+            if !succeeded, let message, message.contains("成功") {
+                succeeded = true
+            }
+        }
+        guard succeeded else {
+            throw NSError(domain: "AltStoreSource", code: 0,
+                          userInfo: [NSLocalizedDescriptionKey: message ?? "lc.sources.unlock.failed".loc])
+        }
+    }
+
     static func load(from url: URL, passUDID: Bool = false) async throws -> (AltStoreSource, Data) {
         if url.isFileURL {
             let data = try Data(contentsOf: url)
@@ -618,7 +691,8 @@ enum AltStoreSourceLoader {
 
         let fallbackTint = string(in: root, keys: ["tintColor", "color"])
         // ESign-style sources put the unlock/purchase page at the top level.
-        let sourceUnlockURL = url(string(in: root, keys: ["unlockURL", "unlockUrl", "payURL", "payUrl"]), baseURL: baseURL)
+        let sourceUnlockURL = url(string(in: root, keys: ["unlockURL", "unlockUrl"]), baseURL: baseURL)
+        let sourcePayURL = url(string(in: root, keys: ["payURL", "payUrl"]), baseURL: baseURL)
         var orderedKeys: [String] = []
         var grouped: [String: AltStoreSourceApp] = [:]
         for rawApp in rawApps {
@@ -651,6 +725,8 @@ enum AltStoreSourceLoader {
             headerURL: url(string(in: root, keys: ["headerURL", "headerUrl"]), baseURL: baseURL),
             tintColor: color(from: fallbackTint),
             website: url(string(in: root, keys: ["website", "homepage", "pageURL", "webSite"]), baseURL: baseURL),
+            unlockURL: sourceUnlockURL,
+            payURL: sourcePayURL,
             apps: apps
         )
     }
@@ -697,6 +773,7 @@ enum AltStoreSourceLoader {
         // unlock/purchase page) so the user sees why it cannot install.
         let downloadURL: URL
         let isLocked: Bool
+        let hasDownloadURL = parsedDownloadURL != nil
         if let parsedDownloadURL, isUsableDownloadURL(parsedDownloadURL) {
             downloadURL = parsedDownloadURL
             isLocked = false
@@ -706,6 +783,15 @@ enum AltStoreSourceLoader {
         } else if let parsedDownloadURL {
             downloadURL = parsedDownloadURL
             isLocked = false
+        } else if string(in: raw, keys: ["iconURL", "iconUrl", "icon_url", "icon", "logo"]) != nil
+                    || string(in: raw, keys: ["versionDescription", "localizedDescription", "description"]) != nil {
+            // Info entry (e.g. 联系客服 with authorization status in its
+            // description): no download link, but the source author put
+            // it there for the user to read. Keep it visible; only
+            // entries with neither link, lock, icon nor description
+            // are dropped as incomplete.
+            downloadURL = unlockURL ?? baseURL
+            isLocked = unlockURL != nil
         } else {
             return nil
         }
@@ -725,6 +811,7 @@ enum AltStoreSourceLoader {
             minimumOSVersion: string(in: raw, keys: ["minimumOSVersion", "minOSVersion", "minimumVersion"]),
             sha256: sha,
             isLocked: isLocked,
+            hasDownloadURL: hasDownloadURL,
             isLanZouCloud: (bool(in: raw, keys: ["isLanZouCloud", "lanzou", "isLanzou"]) ?? false)
                 || (bool(in: fallback, keys: ["isLanZouCloud", "lanzou", "isLanzou"]) ?? false),
             isPrerelease: bool(in: raw, keys: ["prerelease", "beta", "isBeta"]) ?? false
@@ -819,6 +906,7 @@ enum AltStoreSourceLoader {
                     minimumOSVersion: nil,
                     sha256: sha,
                     isLocked: false,
+                    hasDownloadURL: true,
                     isLanZouCloud: false,
                     isPrerelease: prerelease
                 )
@@ -859,6 +947,8 @@ enum AltStoreSourceLoader {
             headerURL: nil,
             tintColor: nil,
             website: target.pageURL,
+            unlockURL: nil,
+            payURL: nil,
             apps: apps
         )
     }
@@ -1063,6 +1153,7 @@ struct LCSourcesView: View {
     @ObservedObject public var searchContext: SearchContext = SearchContext()
     @State private var expandedSources: Set<URL> = []
     @State private var isManagingSources = false
+    @State private var unlockContext: UnlockContext?
     
     @EnvironmentObject private var sharedModel : SharedModel
     
@@ -1094,7 +1185,7 @@ struct LCSourcesView: View {
                                     isExpanded: expandedSources.contains(item.id),
                                     installedVersions: installedVersions,
                                     onRefresh: { Task { await viewModel.refreshSource(item) } },
-                                    onInstall: { app, version in install(app: app, version: version, passUDID: item.passUDID) },
+                                    onInstall: { app, version in install(app: app, version: version, item: item) },
                                     onRemove: { sourcePendingRemoval = item },
                                     toggleExpanded: { toggleExpansion(for: item.id) }
                                 )
@@ -1184,6 +1275,21 @@ struct LCSourcesView: View {
                 )
             }
         }
+        .sheet(item: $unlockContext) { context in
+            UnlockSourceSheet(
+                item: context.item,
+                app: context.app,
+                savedCode: viewModel.unlockCode(for: context.item),
+                onRedeemed: { code in
+                    viewModel.setUnlockCode(code, for: context.item)
+                    // Redeeming binds the UDID server-side; from now on
+                    // this source must be fetched with ?udid= to see
+                    // the unlocked entries.
+                    viewModel.setPassUDID(true, for: context.item)
+                },
+                onClearCode: { viewModel.setUnlockCode("", for: context.item) }
+            )
+        }
         .searchable(text: $searchContext.query, placement: .navigationBarDrawer(displayMode: .always))
 
         .onAppear {
@@ -1269,15 +1375,17 @@ struct LCSourcesView: View {
     }
     
     @MainActor
-    private func install(app: AltStoreSourceApp, version: AltStoreSourceAppVersion?, passUDID: Bool) {
+    private func install(app: AltStoreSourceApp, version: AltStoreSourceAppVersion?, item: AltStoreSourcesViewModel.SourceItem) {
         guard let version = version ?? app.latestVersion else {
             errorMessage = "这个版本没有下载地址"
             return
         }
+        if version.isLocked || !version.hasDownloadURL {
+            unlockContext = UnlockContext(item: item, app: app)
+            return
+        }
         guard version.isDirectlyInstallable else {
             switch version.nonInstallableReason {
-            case "已锁定":
-                errorMessage = "这个版本在源里被锁定（需要解锁码），无法直接安装"
             case "非直链条目":
                 errorMessage = "这个条目不是 IPA 直链（\(version.downloadURL.scheme ?? "未知")://…），是源里的网页/书签类条目，无法直接安装"
             case "非 IPA 文件":
@@ -1287,7 +1395,7 @@ struct LCSourcesView: View {
             }
             return
         }
-        let downloadURL = passUDID
+        let downloadURL = item.passUDID
             ? AltStoreSourceLoader.applyingDeviceUDID(to: version.downloadURL, appendIfMissing: true)
             : version.downloadURL
         withAnimation {
@@ -1726,6 +1834,12 @@ private struct LCSourceAppBanner: View {
     }
     
     private var installTitle: String {
+        if let latest = app.latestVersion, latest.isLocked {
+            return "lc.sources.unlock".loc
+        }
+        if let latest = app.latestVersion, !latest.hasDownloadURL {
+            return "lc.sources.view".loc
+        }
         guard let installedVersion, let latest = app.latestVersion else {
             return "lc.common.install".loc
         }
@@ -1812,7 +1926,7 @@ private struct LCSourceAppBanner: View {
                                 Label(versionLabel(version),
                                       systemImage: version.isDirectlyInstallable ? "arrow.down.circle" : "lock")
                             }
-                            .disabled(!version.isDirectlyInstallable)
+                            .disabled(!version.isDirectlyInstallable && !version.isLocked && version.hasDownloadURL)
                         }
                     } label: {
                         installLabel
@@ -1870,5 +1984,122 @@ private struct SourceIconView: View {
         Image("DefaultIcon")
             .resizable()
             .scaledToFill()
+    }
+}
+
+private struct UnlockContext: Identifiable {
+    let item: AltStoreSourcesViewModel.SourceItem
+    let app: AltStoreSourceApp
+    var id: String { item.url.absoluteString + "|" + app.bundleIdentifier }
+}
+
+/// Locked/info entry sheet: entry description (authorization status
+/// etc.), get-code entry point, and unlock-code redemption.
+private struct UnlockSourceSheet: View {
+    let item: AltStoreSourcesViewModel.SourceItem
+    let app: AltStoreSourceApp
+    let savedCode: String
+    let onRedeemed: (String) -> Void
+    let onClearCode: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage("LCDeviceUDID", store: LCUtils.appGroupUserDefault) private var deviceUDID: String = ""
+    @State private var code: String = ""
+    @State private var isRedeeming = false
+    @State private var errorMessage: String?
+
+    private var detailText: String? {
+        let text = app.latestVersion?.localizedDescription ?? app.description
+        guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return text
+    }
+
+    private var getCodeURL: URL? {
+        item.source?.payURL ?? item.source?.unlockURL
+    }
+
+    var body: some View {
+        NavigationView {
+            Form {
+                if let detailText {
+                    Section {
+                        Text(detailText)
+                    }
+                }
+                Section {
+                    TextField("lc.sources.deviceUDID".loc, text: $deviceUDID)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    TextField("lc.sources.unlockCode".loc, text: $code)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                }
+                Section {
+                    if let getCodeURL {
+                        Button("lc.sources.getUnlockCode".loc) {
+                            UIApplication.shared.open(getCodeURL)
+                        }
+                    }
+                    Button {
+                        redeem()
+                    } label: {
+                        if isRedeeming {
+                            ProgressView()
+                        } else {
+                            Text("lc.sources.unlock".loc)
+                        }
+                    }
+                    .disabled(isRedeeming
+                              || deviceUDID.trimmingCharacters(in: .whitespaces).isEmpty
+                              || code.trimmingCharacters(in: .whitespaces).isEmpty
+                              || item.source?.unlockURL == nil)
+                    if !savedCode.isEmpty {
+                        Button("lc.sources.clearUnlockCode".loc, role: .destructive) {
+                            code = ""
+                            onClearCode()
+                        }
+                    }
+                }
+            }
+            .navigationTitle(app.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("lc.common.done".loc) { dismiss() }
+                }
+            }
+            .alert("lc.common.error".loc, isPresented: Binding(
+                get: { errorMessage != nil },
+                set: { if !$0 { errorMessage = nil } })
+            ) {
+                Button("lc.common.ok".loc, role: .cancel) { errorMessage = nil }
+            } message: {
+                Text(errorMessage ?? "")
+            }
+            .onAppear { code = savedCode }
+        }
+    }
+
+    private func redeem() {
+        guard let unlockURL = item.source?.unlockURL else { return }
+        let udid = deviceUDID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        isRedeeming = true
+        Task {
+            do {
+                try await AltStoreSourceLoader.redeemUnlockCode(
+                    unlockURL: unlockURL, udid: udid, code: trimmedCode)
+                await MainActor.run {
+                    isRedeeming = false
+                    onRedeemed(trimmedCode)
+                    dismiss()
+                }
+            } catch {
+                await MainActor.run {
+                    isRedeeming = false
+                    errorMessage = error.localizedDescription
+                }
+            }
+        }
     }
 }
