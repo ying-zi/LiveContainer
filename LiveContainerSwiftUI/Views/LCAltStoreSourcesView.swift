@@ -45,8 +45,7 @@ struct AltStoreSourceAppVersion: Identifiable, Hashable {
     /// (e.g. `nsk-sign://web?url=...`), .deb/.dylib downloads and
     /// cloud-drive links alongside real IPA direct links.
     var nonInstallableReason: String? {
-        if isLocked { return "已锁定" }
-        if !hasDownloadURL { return "lc.sources.view".loc }
+        if !hasDownloadURL { return "lc.sources.unlock".loc }
         let scheme = downloadURL.scheme?.lowercased() ?? ""
         if scheme != "http" && scheme != "https" {
             return "非直链条目"
@@ -771,27 +770,23 @@ enum AltStoreSourceLoader {
         // and must not be blocked. Only an entry with no usable download
         // link is truly locked; keep it visible (pointing at the source's
         // unlock/purchase page) so the user sees why it cannot install.
+        // Button/intercept rule, solely by downloadURL presence:
+        // has a download link -> 安装; none -> 解锁. The ESign `lock`
+        // flag is not a basis for either (authorized sources return
+        // lock:"1" together with a real downloadURL).
         let downloadURL: URL
-        let isLocked: Bool
         let hasDownloadURL = parsedDownloadURL != nil
-        if let parsedDownloadURL, isUsableDownloadURL(parsedDownloadURL) {
+        let isLocked = !hasDownloadURL
+        if let parsedDownloadURL {
             downloadURL = parsedDownloadURL
-            isLocked = false
-        } else if lockFlag {
-            downloadURL = parsedDownloadURL ?? unlockURL ?? baseURL
-            isLocked = true
-        } else if let parsedDownloadURL {
-            downloadURL = parsedDownloadURL
-            isLocked = false
-        } else if string(in: raw, keys: ["iconURL", "iconUrl", "icon_url", "icon", "logo"]) != nil
+        } else if lockFlag
+                    || string(in: raw, keys: ["iconURL", "iconUrl", "icon_url", "icon", "logo"]) != nil
                     || string(in: raw, keys: ["versionDescription", "localizedDescription", "description"]) != nil {
-            // Info entry (e.g. 联系客服 with authorization status in its
-            // description): no download link, but the source author put
-            // it there for the user to read. Keep it visible; only
-            // entries with neither link, lock, icon nor description
-            // are dropped as incomplete.
+            // Locked/info entry without a download link (e.g. 联系客服
+            // carrying authorization status in its description): keep
+            // it visible with an unlock button. Only entries with
+            // neither link, lock, icon nor description are dropped.
             downloadURL = unlockURL ?? baseURL
-            isLocked = unlockURL != nil
         } else {
             return nil
         }
@@ -818,16 +813,6 @@ enum AltStoreSourceLoader {
         )
     }
 
-    /// A download link that can be handed to the installer as-is:
-    /// http(s), not a .deb/.dylib/.plist payload, not a cloud-drive host.
-    private static func isUsableDownloadURL(_ downloadURL: URL) -> Bool {
-        let scheme = downloadURL.scheme?.lowercased() ?? ""
-        guard scheme == "http" || scheme == "https" else { return false }
-        if ["deb", "dylib", "plist"].contains(downloadURL.pathExtension.lowercased()) { return false }
-        let host = downloadURL.host?.lowercased() ?? ""
-        let blockedHosts = ["lanzou", "lanzoui", "lanzoux", "lanzn", "pan.baidu.com", "aliyundrive.com", "alipan.com", "123pan.com", "quark.cn"]
-        return !blockedHosts.contains(where: { host.contains($0) })
-    }
 
     private static func merge(_ first: AltStoreSourceApp, _ second: AltStoreSourceApp) -> AltStoreSourceApp {
         var seen = Set<String>()
@@ -1380,7 +1365,7 @@ struct LCSourcesView: View {
             errorMessage = "这个版本没有下载地址"
             return
         }
-        if version.isLocked || !version.hasDownloadURL {
+        if !version.hasDownloadURL {
             unlockContext = UnlockContext(item: item, app: app)
             return
         }
@@ -1834,11 +1819,8 @@ private struct LCSourceAppBanner: View {
     }
     
     private var installTitle: String {
-        if let latest = app.latestVersion, latest.isLocked {
-            return "lc.sources.unlock".loc
-        }
         if let latest = app.latestVersion, !latest.hasDownloadURL {
-            return "lc.sources.view".loc
+            return "lc.sources.unlock".loc
         }
         guard let installedVersion, let latest = app.latestVersion else {
             return "lc.common.install".loc
@@ -1926,7 +1908,7 @@ private struct LCSourceAppBanner: View {
                                 Label(versionLabel(version),
                                       systemImage: version.isDirectlyInstallable ? "arrow.down.circle" : "lock")
                             }
-                            .disabled(!version.isDirectlyInstallable && !version.isLocked && version.hasDownloadURL)
+                            .disabled(!version.isDirectlyInstallable && version.hasDownloadURL)
                         }
                     } label: {
                         installLabel
