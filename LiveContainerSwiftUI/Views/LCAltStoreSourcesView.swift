@@ -1987,6 +1987,19 @@ private struct SourceAppDetailSheet: View {
 
     @Environment(\.dismiss) private var dismiss
 
+    /// Detail metadata: version/size, plus the bundle identifier only
+    /// when the source provided a real one (not a synthesized
+    /// `unknown.`/`github.` placeholder).
+    private var detailMetadataText: String {
+        let bundleId = app.bundleIdentifier
+        guard !bundleId.isEmpty,
+              !bundleId.hasPrefix("unknown."),
+              !bundleId.hasPrefix("github.") else {
+            return metadataText
+        }
+        return metadataText.isEmpty ? bundleId : metadataText + " • " + bundleId
+    }
+
     private var detailText: String? {
         let text = app.latestVersion?.localizedDescription ?? app.description ?? app.subtitle
         guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
@@ -2003,7 +2016,7 @@ private struct SourceAppDetailSheet: View {
                             .clipShape(RoundedRectangle(cornerRadius: 14))
                         VStack(alignment: .leading, spacing: 6) {
                             Text(app.name).font(.title3).bold()
-                            Text(metadataText)
+                            Text(detailMetadataText)
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
