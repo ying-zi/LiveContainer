@@ -45,6 +45,9 @@ cd "$BUILD_DIR"
 rm -rf Payload
 mv "$BUILD_DIR/archive.xcarchive/Products/Applications" Payload
 rm -rf Payload/LiveContainer.app/Frameworks/SideStoreSupport.framework
+# Short-name symlink for rewritten jailbreak hook-engine dependencies:
+# @rpath/libsubstrate.dylib -> bundled CydiaSubstrate (same file, no dual instance)
+ln -sf CydiaSubstrate.framework/CydiaSubstrate Payload/LiveContainer.app/Frameworks/libsubstrate.dylib
 find Payload -type d -name "_CodeSignature" -prune -exec rm -rf {} +
 find Payload -name "embedded.mobileprovision" -delete
 
