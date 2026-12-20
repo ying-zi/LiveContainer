@@ -118,10 +118,8 @@ static void TweakLoaderConstructor() {
 
     // 面板/崩溃自愈先行：处置上次崩溃的自动禁用要作用于本次加载，
     // 且无插件时面板与崩溃记录也要可用，故放在 nothing-to-load 之前。
-    BOOL isMainProcess = NSUserDefaults.lcGuestAppId == nil;
     [LCTweakPanel prepareWithGlobalFolder:globalTweakFolder
-                        tweakFolderName:tweakFolderName
-                               mainOnly:isMainProcess];
+                        tweakFolderName:tweakFolderName];
 
     if([globalTweaks count] <= 1 && tweakFolderName.length == 0) {
         // nothing to load
@@ -167,7 +165,6 @@ static void TweakLoaderConstructor() {
         NSLog(@"Loading tweaks from the global folder");
 
         for (NSURL *fileURL in globalTweaks) {
-            if (isMainProcess) break; // 主 App 只加载 Livecontainer 文件夹，不加载全局模块
             NSString *name = fileURL.lastPathComponent;
             if ([name isEqualToString:@"TweakLoader.dylib"]) {
                 // skip loading myself

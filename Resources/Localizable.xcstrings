@@ -22900,13 +22900,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Place your tweaks into the “Livecontainer” folder inside the Tweaks folder and LiveContainer itself will pick them up."
+            "value" : "LiveContainer itself will load tweaks from the global Tweaks folder and the “Livecontainer” folder inside it."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "启用后，LiveContainer自身只加载模块文件夹内 Livecontainer 文件夹中的模块。"
+            "value" : "启用后，LiveContainer自身会加载全局模块与模块文件夹内 Livecontainer 文件夹中的模块。"
           }
         }
       }
