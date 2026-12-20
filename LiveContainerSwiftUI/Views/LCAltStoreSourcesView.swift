@@ -93,13 +93,15 @@ final class AltStoreSourcesViewModel: ObservableObject {
         var source: AltStoreSource?
         var isLoading: Bool
         var error: String?
+        var passUDID: Bool
 
-        init(url: URL, isLoading: Bool = false, source: AltStoreSource? = nil, error: String? = nil) {
+        init(url: URL, isLoading: Bool = false, source: AltStoreSource? = nil, error: String? = nil, passUDID: Bool = false) {
             self.url = url
             self.id = url
             self.isLoading = isLoading
             self.source = source
             self.error = error
+            self.passUDID = passUDID
         }
 
         var displayName: String {
@@ -118,6 +120,7 @@ final class AltStoreSourcesViewModel: ObservableObject {
     @Published private(set) var sources: [SourceItem] = []
     @Published var isRefreshingAll = false
     private let defaultsKey = "LCAltStoreSourceURLs"
+    private let udidFlagsKey = "LCAltStoreSourceUDIDFlags"
     private let cacheDirectoryName = "AltStoreSourceCache"
     private var hasLoadedSources = false
 
@@ -128,7 +131,7 @@ final class AltStoreSourcesViewModel: ObservableObject {
         Task { await refreshAllSources() }
     }
 
-    func addSource(from rawValue: String) async -> String? {
+    func addSource(from rawValue: String, passUDID: Bool = false) async -> String? {
         let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "软件源地址无效" }
 
@@ -136,7 +139,7 @@ final class AltStoreSourcesViewModel: ObservableObject {
             return "暂不支持加密的 source[...] 分享码，请改用软件源地址或 JSON 文件"
         }
         if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") {
-            return await addImportedSource(data: Data(trimmed.utf8), suggestedName: "粘贴的软件源")
+            return await addImportedSource(data: Data(trimmed.utf8), suggestedName: "粘贴的软件源", passUDID: passUDID)
         }
         guard let normalizedURL = normalizeSourceURL(from: trimmed) else {
             return "软件源地址无效"
@@ -144,13 +147,13 @@ final class AltStoreSourcesViewModel: ObservableObject {
         if sources.contains(where: { $0.url == normalizedURL }) {
             return "这个软件源已经添加过了"
         }
-        sources.append(SourceItem(url: normalizedURL, isLoading: true))
+        sources.append(SourceItem(url: normalizedURL, isLoading: true, passUDID: passUDID))
         persistSources()
         await refreshSource(url: normalizedURL)
         return nil
     }
 
-    func addImportedSource(data: Data, suggestedName: String) async -> String? {
+    func addImportedSource(data: Data, suggestedName: String, passUDID: Bool = false) async -> String? {
         do {
             // Validate before saving so a bad paste/file does not become a dead source.
             _ = try AltStoreSourceLoader.decode(from: data, baseURL: URL(fileURLWithPath: "/"))
@@ -166,7 +169,7 @@ final class AltStoreSourcesViewModel: ObservableObject {
                 return "这个软件源已经添加过了"
             }
             try data.write(to: fileURL, options: .atomic)
-            sources.append(SourceItem(url: fileURL, isLoading: true))
+            sources.append(SourceItem(url: fileURL, isLoading: true, passUDID: passUDID))
             persistSources()
             await refreshSource(url: fileURL)
             return nil
@@ -182,6 +185,13 @@ final class AltStoreSourcesViewModel: ObservableObject {
         if item.url.isFileURL, item.url.path.contains("/ImportedSources/") {
             try? FileManager.default.removeItem(at: item.url)
         }
+    }
+
+    func setPassUDID(_ passUDID: Bool, for item: SourceItem) {
+        guard let index = sources.firstIndex(where: { $0.url == item.url }) else { return }
+        sources[index].passUDID = passUDID
+        persistSources()
+        Task { await refreshSource(url: item.url) }
     }
 
     func refreshSource(_ item: SourceItem) async {
@@ -203,7 +213,7 @@ final class AltStoreSourcesViewModel: ObservableObject {
         sources[index].error = nil
         let previousData = cachedData(for: url)
         do {
-            let (source, data) = try await AltStoreSourceLoader.load(from: url)
+            let (source, data) = try await AltStoreSourceLoader.load(from: url, passUDID: sources[index].passUDID)
             guard let sourceIndex = sources.firstIndex(where: { $0.url == url }) else { return }
             sources[sourceIndex].source = source
             sources[sourceIndex].isLoading = false
@@ -221,8 +231,9 @@ final class AltStoreSourcesViewModel: ObservableObject {
 
     private func loadStoredSources() {
         let stored = UserDefaults.standard.array(forKey: defaultsKey) as? [String] ?? []
+        let flags = UserDefaults.standard.dictionary(forKey: udidFlagsKey) as? [String: Bool] ?? [:]
         let urls = stored.compactMap { URL(string: $0) }
-        self.sources = urls.map { SourceItem(url: $0, isLoading: false) }
+        self.sources = urls.map { SourceItem(url: $0, isLoading: false, passUDID: flags[$0.absoluteString] ?? false) }
         for index in sources.indices {
             let url = sources[index].url
             if let data = cachedData(for: url),
@@ -234,6 +245,18 @@ final class AltStoreSourcesViewModel: ObservableObject {
 
     private func persistSources() {
         UserDefaults.standard.set(sources.map { $0.url.absoluteString }, forKey: defaultsKey)
+        UserDefaults.standard.set(
+            Dictionary(uniqueKeysWithValues: sources.map { ($0.url.absoluteString, $0.passUDID) }),
+            forKey: udidFlagsKey)
+    }
+
+    /// A source address that already carries a udid parameter or
+    /// placeholder clearly expects one, so its toggle defaults on.
+    static func suggestsPassUDID(_ rawValue: String) -> Bool {
+        let lower = rawValue.lowercased()
+        return lower.contains("udid=") || lower.contains("{udid}")
+            || lower.contains("[udid]") || lower.contains("%udid%")
+            || lower.contains("$udid")
     }
 
     private func normalizeSourceURL(from rawValue: String) -> URL? {
@@ -413,14 +436,14 @@ enum AltStoreSourceLoader {
         return components.url ?? url
     }
 
-    static func load(from url: URL) async throws -> (AltStoreSource, Data) {
+    static func load(from url: URL, passUDID: Bool = false) async throws -> (AltStoreSource, Data) {
         if url.isFileURL {
             let data = try Data(contentsOf: url)
             return (try decode(from: data, baseURL: url), data)
         }
         let isGitHub = githubTarget(from: url) != nil
         let requestURL = isGitHub ? (githubTarget(from: url)?.apiURL ?? url)
-            : applyingDeviceUDID(to: url, appendIfMissing: true)
+            : (passUDID ? applyingDeviceUDID(to: url, appendIfMissing: true) : url)
         var request = URLRequest(url: requestURL)
         request.setValue("LiveContainer", forHTTPHeaderField: "User-Agent")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -1038,7 +1061,7 @@ struct LCSourcesView: View {
                                     isExpanded: expandedSources.contains(item.id),
                                     installedVersions: installedVersions,
                                     onRefresh: { Task { await viewModel.refreshSource(item) } },
-                                    onInstall: { app, version in install(app: app, version: version, sourceURL: item.url) },
+                                    onInstall: { app, version in install(app: app, version: version, passUDID: item.passUDID) },
                                     onRemove: { sourcePendingRemoval = item },
                                     toggleExpanded: { toggleExpansion(for: item.id) }
                                 )
@@ -1113,8 +1136,8 @@ struct LCSourcesView: View {
                 ManageSourcesSheet(
                     viewModel: viewModel,
                     isPresented: $isManagingSources,
-                    onAdd: { rawValue in
-                        await handleAddSource(rawValue)
+                    onAdd: { rawValue, passUDID in
+                        await handleAddSource(rawValue, passUDID: passUDID)
                     }
                 )
                 .presentationDetents([.large])
@@ -1122,8 +1145,8 @@ struct LCSourcesView: View {
                 ManageSourcesSheet(
                     viewModel: viewModel,
                     isPresented: $isManagingSources,
-                    onAdd: { rawValue in
-                        await handleAddSource(rawValue)
+                    onAdd: { rawValue, passUDID in
+                        await handleAddSource(rawValue, passUDID: passUDID)
                     }
                 )
             }
@@ -1201,10 +1224,10 @@ struct LCSourcesView: View {
     }
     
     @MainActor
-    private func handleAddSource(_ rawValue: String) async -> Bool {
+    private func handleAddSource(_ rawValue: String, passUDID: Bool = false) async -> Bool {
         let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
-        let error = await viewModel.addSource(from: trimmed)
+        let error = await viewModel.addSource(from: trimmed, passUDID: passUDID)
         if let error {
             errorMessage = error
             return false
@@ -1213,7 +1236,7 @@ struct LCSourcesView: View {
     }
     
     @MainActor
-    private func install(app: AltStoreSourceApp, version: AltStoreSourceAppVersion?, sourceURL: URL) {
+    private func install(app: AltStoreSourceApp, version: AltStoreSourceAppVersion?, passUDID: Bool) {
         guard let version = version ?? app.latestVersion else {
             errorMessage = "这个版本没有下载地址"
             return
@@ -1231,9 +1254,9 @@ struct LCSourcesView: View {
             }
             return
         }
-        let sameHost = version.downloadURL.host?.lowercased() == sourceURL.host?.lowercased()
-        let downloadURL = AltStoreSourceLoader.applyingDeviceUDID(
-            to: version.downloadURL, appendIfMissing: sameHost)
+        let downloadURL = passUDID
+            ? AltStoreSourceLoader.applyingDeviceUDID(to: version.downloadURL, appendIfMissing: true)
+            : version.downloadURL
         withAnimation {
             DataManager.shared.model.selectedTab = .apps
         }
@@ -1265,7 +1288,7 @@ struct LCSourcesView: View {
                 }
                 if let sourceUrl {
                     DataManager.shared.model.selectedTab = .sources
-                    Task { await handleAddSource(sourceUrl) }
+                    Task { await handleAddSource(sourceUrl, passUDID: AltStoreSourcesViewModel.suggestsPassUDID(sourceUrl)) }
                 }
             }
         }
@@ -1275,9 +1298,11 @@ struct LCSourcesView: View {
 private struct ManageSourcesSheet: View {
     @ObservedObject var viewModel: AltStoreSourcesViewModel
     @Binding var isPresented: Bool
-    let onAdd: (String) async -> Bool
+    let onAdd: (String, Bool) async -> Bool
     
     @State private var manualSourceValue = ""
+    @State private var passUDID = false
+    @State private var passUDIDTouched = false
     @State private var isAddingManual = false
     @State private var isImportingJSON = false
     @State private var importError: String?
@@ -1327,6 +1352,11 @@ private struct ManageSourcesSheet: View {
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                         .textSelection(.enabled)
+                                    Toggle("lc.sources.passUDID".loc, isOn: Binding(
+                                        get: { item.passUDID },
+                                        set: { viewModel.setPassUDID($0, for: item) }
+                                    ))
+                                    .font(.subheadline)
                                 }
                             }
                             .swipeActions(edge: .trailing) {
@@ -1350,6 +1380,16 @@ private struct ManageSourcesSheet: View {
                             .autocapitalization(.none)
                             .disableAutocorrection(true)
                             .focused($isManualFieldFocused)
+                            .onChange(of: manualSourceValue) { newValue in
+                                if !passUDIDTouched {
+                                    passUDID = AltStoreSourcesViewModel.suggestsPassUDID(newValue)
+                                }
+                            }
+                        
+                        Toggle("lc.sources.passUDID".loc, isOn: Binding(
+                            get: { passUDID },
+                            set: { passUDID = $0; passUDIDTouched = true }
+                        ))
                         
                         Button {
                             attemptManualAdd()
@@ -1450,7 +1490,8 @@ private struct ManageSourcesSheet: View {
                     Task {
                         let error = await viewModel.addImportedSource(
                             data: data,
-                            suggestedName: url.deletingPathExtension().lastPathComponent
+                            suggestedName: url.deletingPathExtension().lastPathComponent,
+                            passUDID: passUDID
                         )
                         isAddingManual = false
                         if let error {
@@ -1493,9 +1534,11 @@ private struct ManageSourcesSheet: View {
         guard !trimmed.isEmpty, !isAddingManual else { return }
         isAddingManual = true
         Task {
-            let success = await onAdd(trimmed)
+            let success = await onAdd(trimmed, passUDID)
             if success {
                 manualSourceValue = ""
+                passUDID = false
+                passUDIDTouched = false
                 isManualFieldFocused = false
             }
             isAddingManual = false
