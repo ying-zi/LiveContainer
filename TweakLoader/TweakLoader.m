@@ -104,6 +104,17 @@ static void TweakLoaderConstructor() {
     id tweakFolderValue = NSUserDefaults.guestAppInfo[@"LCTweakFolder"];
     NSString *tweakFolderName = [tweakFolderValue isKindOfClass:NSString.class]
         ? tweakFolderValue : nil;
+    // "Livecontainer" 是主 App 专属插件保留文件夹：仅主进程加载，
+    // 客体即使误选为专属文件夹也不加载、面板不显示。
+    if (NSUserDefaults.lcGuestAppId) {
+        if ([tweakFolderName caseInsensitiveCompare:@"Livecontainer"] == NSOrderedSame) {
+            tweakFolderName = nil;
+        }
+    } else {
+        // 主进程（LCLoadTweaksToSelf）：专属文件夹即主 App 保留文件夹，
+        // 面板扫描与递归加载都走它；全局根目录插件照常加载。
+        tweakFolderName = @"Livecontainer";
+    }
 
     // 面板/崩溃自愈先行：处置上次崩溃的自动禁用要作用于本次加载，
     // 且无插件时面板与崩溃记录也要可用，故放在 nothing-to-load 之前。

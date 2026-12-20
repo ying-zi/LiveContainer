@@ -20,6 +20,10 @@ struct LCPath {
     public static let dataPath = docPath.appendingPathComponent("Data/Application")
     public static let appGroupPath = docPath.appendingPathComponent("Data/AppGroup")
     public static let tweakPath = docPath.appendingPathComponent("Tweaks")
+    // 主 App 专属插件文件夹（保留名）：里面的插件仅适用于主 App，
+    // 客体不加载、客体内面板不显示。靠放置位置声明适用范围，不靠 plist。
+    public static let mainAppTweakFolderName = "Livecontainer"
+    public static let mainAppTweakPath = tweakPath.appendingPathComponent(mainAppTweakFolderName)
     
     public static let lcGroupDocPath = {
         let fm = FileManager()
@@ -46,7 +50,7 @@ struct LCPath {
     /// how to move it into this private container.
     public static func ensurePrivateDocumentPaths() {
         let fm = FileManager()
-        for path in [bundlePath, dataPath, appGroupPath, tweakPath] {
+        for path in [bundlePath, dataPath, appGroupPath, tweakPath, mainAppTweakPath] {
             try? fm.createDirectory(at: path, withIntermediateDirectories: true)
         }
         let readmeURL = docPath.appendingPathComponent("LiveContainer 数据说明.txt")
@@ -76,6 +80,10 @@ struct LCPath {
         }
         if !fm.fileExists(atPath: LCPath.lcGroupTweakPath.path) {
             try fm.createDirectory(at: LCPath.lcGroupTweakPath, withIntermediateDirectories: true)
+        }
+        let groupMainAppTweakPath = LCPath.lcGroupTweakPath.appendingPathComponent(LCPath.mainAppTweakFolderName)
+        if !fm.fileExists(atPath: groupMainAppTweakPath.path) {
+            try fm.createDirectory(at: groupMainAppTweakPath, withIntermediateDirectories: true)
         }
     }
 }

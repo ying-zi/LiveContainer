@@ -97,6 +97,7 @@ struct LiveContainerSwiftUIApp : SwiftUI.App {
             
             // load tweak folders
             try fm.createDirectory(at: LCPath.tweakPath, withIntermediateDirectories: true)
+            try fm.createDirectory(at: LCPath.mainAppTweakPath, withIntermediateDirectories: true)
             let tweakDirs = try fm.contentsOfDirectory(atPath: LCPath.tweakPath.path)
             for tweakDir in tweakDirs {
                 let tweakDirUrl = LCPath.tweakPath.appendingPathComponent(tweakDir)
@@ -104,6 +105,8 @@ struct LiveContainerSwiftUIApp : SwiftUI.App {
                     continue
                 }
                 let folderName = tweakDir.hasSuffix(".disabled") ? String(tweakDir.dropLast(".disabled".count)) : tweakDir
+                // 主 App 专属保留文件夹不进客体专属文件夹候选，避免客体误选加载。
+                if folderName.caseInsensitiveCompare(LCPath.mainAppTweakFolderName) == .orderedSame { continue }
                 tempTweakFolderNames.append(folderName)
             }
         } catch {
