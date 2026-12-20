@@ -4,11 +4,18 @@
 //
 //  Created by Stephen B on 2025/2/15.
 //
+//  Source compatibility layer:
+//  - AltStore / SideStore JSON (nested `versions` and legacy flat entries)
+//  - ESign / 轻松签 / 全能签 JSON (flat entries, string numbers, lock/Lanzou flags)
+//  - Generic JSON files, pasted JSON and local JSON imports
+//  - GitHub repository / Releases pages, resolved through the Releases API
+//
 
 import Foundation
 import SwiftUI
 import UIKit
 import CryptoKit
+import UniformTypeIdentifiers
 
 struct AltStoreSourceAppVersion: Identifiable, Hashable {
     let id = UUID()
@@ -18,6 +25,36 @@ struct AltStoreSourceAppVersion: Identifiable, Hashable {
     let localizedDescription: String?
     let downloadURL: URL
     let size: Int64?
+    let minimumOSVersion: String?
+    let sha256: String?
+    let isLocked: Bool
+    let isLanZouCloud: Bool
+    let isPrerelease: Bool
+
+    var isDirectlyInstallable: Bool {
+        nonInstallableReason == nil
+    }
+
+    /// Why this entry cannot be installed directly, if it cannot.
+    /// ESign-style sources mix in web/bookmark pseudo-entries
+    /// (e.g. `nsk-sign://web?url=...`), .deb/.dylib downloads and
+    /// cloud-drive links alongside real IPA direct links.
+    var nonInstallableReason: String? {
+        if isLocked { return "已锁定" }
+        let scheme = downloadURL.scheme?.lowercased() ?? ""
+        if scheme != "http" && scheme != "https" {
+            return "非直链条目"
+        }
+        let pathExtension = downloadURL.pathExtension.lowercased()
+        if ["deb", "dylib", "plist"].contains(pathExtension) {
+            return "非 IPA 文件"
+        }
+        if isLanZouCloud { return "网盘链接" }
+        let host = downloadURL.host?.lowercased() ?? ""
+        let blockedHosts = ["lanzou", "lanzoui", "lanzoux", "lanzn", "pan.baidu.com", "aliyundrive.com", "alipan.com", "123pan.com", "quark.cn"]
+        if blockedHosts.contains(where: { host.contains($0) }) { return "网盘链接" }
+        return nil
+    }
 }
 
 struct AltStoreSourceApp: Identifiable, Hashable {
@@ -48,70 +85,6 @@ struct AltStoreSource: Identifiable, Hashable {
     let apps: [AltStoreSourceApp]
 }
 
-private struct AltStoreSourceResponse: Decodable {
-    let name: String?
-    let identifier: String?
-    let subtitle: String?
-    let description: String?
-    let iconURL: String?
-    let headerURL: String?
-    let tintColor: String?
-    let website: String?
-    let apps: [AltStoreSourceAppResponse]?
-}
-
-private struct AltStoreSourceAppResponse: Decodable {
-    let beta: Bool?
-    let name: String?
-    let bundleIdentifier: String?
-    let developerName: String?
-    let subtitle: String?
-    let version: String?
-    let versionDate: String?
-    let versionDescription: String?
-    let downloadURL: String?
-    let localizedDescription: String?
-    let iconURL: String?
-    let tintColor: String?
-    let screenshotURLs: [String]?
-    let versions: [AltStoreSourceAppVersionResponse]?
-    
-    enum CodingKeys: String, CodingKey {
-        case beta
-        case name
-        case bundleIdentifier
-        case developerName
-        case subtitle
-        case version
-        case versionDate
-        case versionDescription
-        case downloadURL
-        case localizedDescription
-        case iconURL
-        case tintColor
-        case screenshotURLs
-        case versions
-    }
-}
-
-private struct AltStoreSourceAppVersionResponse: Decodable {
-    let version: String?
-    let buildVersion: String?
-    let date: String?
-    let localizedDescription: String?
-    let downloadURL: String?
-    let size: Int64?
-    
-    enum CodingKeys: String, CodingKey {
-        case version
-        case buildVersion = "buildNumber"
-        case date
-        case localizedDescription
-        case downloadURL
-        case size
-    }
-}
-
 @MainActor
 final class AltStoreSourcesViewModel: ObservableObject {
     struct SourceItem: Identifiable, Hashable {
@@ -120,7 +93,7 @@ final class AltStoreSourcesViewModel: ObservableObject {
         var source: AltStoreSource?
         var isLoading: Bool
         var error: String?
-        
+
         init(url: URL, isLoading: Bool = false, source: AltStoreSource? = nil, error: String? = nil) {
             self.url = url
             self.id = url
@@ -128,110 +101,126 @@ final class AltStoreSourcesViewModel: ObservableObject {
             self.source = source
             self.error = error
         }
-        
+
         var displayName: String {
-            if let source {
-                return source.name
-            }
-            if let host = url.host, !host.isEmpty {
-                return host
-            }
+            if let source { return source.name }
+            if url.isFileURL { return url.deletingPathExtension().lastPathComponent }
+            if let host = url.host, !host.isEmpty { return host }
             return url.absoluteString
         }
-        
+
         var primaryIconURL: URL? {
-            if let icon = source?.iconURL {
-                return icon
-            }
-            if let appIcon = source?.apps.first(where: { $0.iconURL != nil })?.iconURL {
-                return appIcon
-            }
-            return nil
+            if let icon = source?.iconURL { return icon }
+            return source?.apps.first(where: { $0.iconURL != nil })?.iconURL
         }
     }
-    
+
     @Published private(set) var sources: [SourceItem] = []
     @Published var isRefreshingAll = false
     private let defaultsKey = "LCAltStoreSourceURLs"
-
     private let cacheDirectoryName = "AltStoreSourceCache"
     private var hasLoadedSources = false
-    
+
     func loadSourcesIfNeeded() {
         guard !hasLoadedSources else { return }
         hasLoadedSources = true
         loadStoredSources()
-        Task {
-            await refreshAllSources()
-        }
+        Task { await refreshAllSources() }
     }
-    
+
     func addSource(from rawValue: String) async -> String? {
-        guard let normalizedURL = normalizeSourceURL(from: rawValue) else {
-            return "lc.sources.error.invalidUrl".loc
+        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "软件源地址无效" }
+
+        if trimmed.lowercased().hasPrefix("source[") {
+            return "暂不支持加密的 source[...] 分享码，请改用软件源地址或 JSON 文件"
         }
-        
+        if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") {
+            return await addImportedSource(data: Data(trimmed.utf8), suggestedName: "粘贴的软件源")
+        }
+        guard let normalizedURL = normalizeSourceURL(from: trimmed) else {
+            return "软件源地址无效"
+        }
         if sources.contains(where: { $0.url == normalizedURL }) {
-            return "lc.sources.error.duplicate".loc
+            return "这个软件源已经添加过了"
         }
-        
         sources.append(SourceItem(url: normalizedURL, isLoading: true))
         persistSources()
         await refreshSource(url: normalizedURL)
         return nil
     }
-    
+
+    func addImportedSource(data: Data, suggestedName: String) async -> String? {
+        do {
+            // Validate before saving so a bad paste/file does not become a dead source.
+            _ = try AltStoreSourceLoader.decode(from: data, baseURL: URL(fileURLWithPath: "/"))
+            let directory = try importedSourcesDirectory()
+            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            let safeName = suggestedName
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { !$0.isEmpty }
+                .joined(separator: "-")
+            let fileName = "\(safeName.isEmpty ? "source" : safeName)-\(String(digest.prefix(12))).json"
+            let fileURL = directory.appendingPathComponent(fileName)
+            if sources.contains(where: { $0.url == fileURL }) {
+                return "这个软件源已经添加过了"
+            }
+            try data.write(to: fileURL, options: .atomic)
+            sources.append(SourceItem(url: fileURL, isLoading: true))
+            persistSources()
+            await refreshSource(url: fileURL)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
     func removeSource(_ item: SourceItem) {
         sources.removeAll { $0.id == item.id }
         persistSources()
         removeCache(for: item.url)
+        if item.url.isFileURL, item.url.path.contains("/ImportedSources/") {
+            try? FileManager.default.removeItem(at: item.url)
+        }
     }
-    
+
     func refreshSource(_ item: SourceItem) async {
         await refreshSource(url: item.url)
     }
-    
+
     func refreshAllSources() async {
-        guard !sources.isEmpty else {
-            return
-        }
+        guard !sources.isEmpty else { return }
         isRefreshingAll = true
         for url in sources.map({ $0.url }) {
             await refreshSource(url: url)
         }
         isRefreshingAll = false
     }
-    
+
     private func refreshSource(url: URL) async {
-        guard let index = sources.firstIndex(where: { $0.url == url }) else {
-            return
-        }
+        guard let index = sources.firstIndex(where: { $0.url == url }) else { return }
         sources[index].isLoading = true
         sources[index].error = nil
         let previousData = cachedData(for: url)
         do {
             let (source, data) = try await AltStoreSourceLoader.load(from: url)
-            guard let sourceIndex = sources.firstIndex(where: { $0.url == url }) else {
-                return
-            }
-            if let previousData, previousData == data {
-                sources[sourceIndex].isLoading = false
-                return
-            }
+            guard let sourceIndex = sources.firstIndex(where: { $0.url == url }) else { return }
             sources[sourceIndex].source = source
             sources[sourceIndex].isLoading = false
-            storeCache(data, for: url)
+            if previousData != data {
+                storeCache(data, for: url)
+            }
         } catch {
             if let sourceIndex = sources.firstIndex(where: { $0.url == url }) {
-                sources[sourceIndex].error = error.localizedDescription
+                // Keep the last good catalogue visible when a refresh fails.
+                sources[sourceIndex].error = sources[sourceIndex].source == nil ? error.localizedDescription : nil
                 sources[sourceIndex].isLoading = false
             }
         }
     }
-    
+
     private func loadStoredSources() {
-        let defaults = UserDefaults.standard
-        let stored = defaults.array(forKey: defaultsKey) as? [String] ?? []
+        let stored = UserDefaults.standard.array(forKey: defaultsKey) as? [String] ?? []
         let urls = stored.compactMap { URL(string: $0) }
         self.sources = urls.map { SourceItem(url: $0, isLoading: false) }
         for index in sources.indices {
@@ -242,27 +231,38 @@ final class AltStoreSourcesViewModel: ObservableObject {
             }
         }
     }
-    
+
     private func persistSources() {
-        let urls = sources.map { $0.url.absoluteString }
-        UserDefaults.standard.set(urls, forKey: defaultsKey)
+        UserDefaults.standard.set(sources.map { $0.url.absoluteString }, forKey: defaultsKey)
     }
-    
+
     private func normalizeSourceURL(from rawValue: String) -> URL? {
-        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            return nil
+        var trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Accept share text that contains a URL among other words.
+        if let range = trimmed.range(of: #"https?://[^\s<>"']+"#, options: .regularExpression) {
+            trimmed = String(trimmed[range]).trimmingCharacters(in: CharacterSet(charactersIn: "，。；;）)】]"))
         }
         if trimmed.hasPrefix("/") {
             return URL(fileURLWithPath: trimmed)
         }
-        if let url = URL(string: trimmed), let scheme = url.scheme, !scheme.isEmpty {
-            return url
+        // GitHub shorthand: owner/repo
+        if trimmed.range(of: #"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"#, options: .regularExpression) != nil {
+            return URL(string: "https://github.com/\(trimmed)/releases")
         }
-        if let httpsURL = URL(string: "https://\(trimmed)") {
-            return httpsURL
+        if !trimmed.contains("://") {
+            trimmed = "https://\(trimmed)"
         }
-        return nil
+        guard let url = AltStoreSourceLoader.flexibleURL(from: trimmed), let scheme = url.scheme, !scheme.isEmpty else {
+            return nil
+        }
+        return AltStoreSourceLoader.canonicalGitHubURL(url) ?? url
+    }
+
+    private func importedSourcesDirectory() throws -> URL {
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let directory = documents.appendingPathComponent("ImportedSources", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
     }
 }
 
@@ -271,22 +271,17 @@ private extension AltStoreSourcesViewModel {
         guard let fileURL = cacheFileURL(for: url) else { return nil }
         return try? Data(contentsOf: fileURL)
     }
-    
+
     func storeCache(_ data: Data, for url: URL) {
         guard let fileURL = cacheFileURL(for: url) else { return }
-        do {
-            try data.write(to: fileURL, options: .atomic)
-        } catch {
-            // Ignore cache write errors
-        }
+        try? data.write(to: fileURL, options: .atomic)
     }
-    
+
     func cacheFileURL(for url: URL) -> URL? {
         guard let directory = ensureCacheDirectory() else { return nil }
-        let fileName = cacheFileName(for: url)
-        return directory.appendingPathComponent(fileName)
+        return directory.appendingPathComponent(cacheFileName(for: url))
     }
-    
+
     func ensureCacheDirectory() -> URL? {
         guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
         let directory = caches.appendingPathComponent(cacheDirectoryName, isDirectory: true)
@@ -299,154 +294,634 @@ private extension AltStoreSourcesViewModel {
         }
         return directory
     }
-    
+
     func cacheFileName(for url: URL) -> String {
-        let data = Data(url.absoluteString.utf8)
-        let digest = SHA256.hash(data: data)
-        let hex = digest.map { String(format: "%02x", $0) }.joined()
-        return "\(hex).json"
+        let digest = SHA256.hash(data: Data(url.absoluteString.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined() + ".json"
     }
-    
+
     func removeCache(for url: URL) {
         guard let fileURL = cacheFileURL(for: url) else { return }
-        do {
-            try FileManager.default.removeItem(at: fileURL)
-        } catch {
-            // Ignore cache removal errors
-        }
+        try? FileManager.default.removeItem(at: fileURL)
     }
 }
 
 enum AltStoreSourceLoader {
+    private typealias JSONObject = [String: Any]
+
+    struct GitHubTarget {
+        let owner: String
+        let repo: String
+        let tag: String?
+        let latestOnly: Bool
+
+        var apiURL: URL {
+            if let tag {
+                let encoded = tag.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? tag
+                return URL(string: "https://api.github.com/repos/\(owner)/\(repo)/releases/tags/\(encoded)")!
+            }
+            if latestOnly {
+                return URL(string: "https://api.github.com/repos/\(owner)/\(repo)/releases/latest")!
+            }
+            return URL(string: "https://api.github.com/repos/\(owner)/\(repo)/releases?per_page=30")!
+        }
+
+        var pageURL: URL {
+            if let tag {
+                return URL(string: "https://github.com/\(owner)/\(repo)/releases/tag/\(tag)")!
+            }
+            return URL(string: "https://github.com/\(owner)/\(repo)/releases")!
+        }
+    }
+
+    static func canonicalGitHubURL(_ url: URL) -> URL? {
+        githubTarget(from: url)?.pageURL
+    }
+
+    static func githubTarget(from url: URL) -> GitHubTarget? {
+        let host = url.host?.lowercased() ?? ""
+        let parts = url.pathComponents.filter { $0 != "/" && !$0.isEmpty }
+        if host == "api.github.com" {
+            guard parts.count >= 4, parts[0] == "repos", parts[3] == "releases" else { return nil }
+            if parts.count >= 6, parts[4] == "tags" {
+                return GitHubTarget(owner: parts[1], repo: parts[2], tag: parts[5], latestOnly: false)
+            }
+            return GitHubTarget(owner: parts[1], repo: parts[2], tag: nil, latestOnly: parts.count >= 5 && parts[4] == "latest")
+        }
+        guard host == "github.com" || host == "www.github.com", parts.count >= 2 else { return nil }
+        let owner = parts[0]
+        let repo = parts[1].hasSuffix(".git") ? String(parts[1].dropLast(4)) : parts[1]
+        // A raw/blob JSON link is a normal JSON source, not a Releases source.
+        if parts.count >= 3, ["blob", "raw", "tree"].contains(parts[2]) {
+            return nil
+        }
+        if parts.count >= 5, parts[2] == "releases", parts[3] == "tag" {
+            return GitHubTarget(owner: owner, repo: repo, tag: parts[4], latestOnly: false)
+        }
+        if parts.count >= 4, parts[2] == "releases", parts[3] == "latest" {
+            return GitHubTarget(owner: owner, repo: repo, tag: nil, latestOnly: true)
+        }
+        if parts.count == 2 || (parts.count >= 3 && parts[2] == "releases") {
+            return GitHubTarget(owner: owner, repo: repo, tag: nil, latestOnly: false)
+        }
+        return nil
+    }
+
     static func load(from url: URL) async throws -> (AltStoreSource, Data) {
-        let (data, response) = try await URLSession.shared.data(from: url)
+        if url.isFileURL {
+            let data = try Data(contentsOf: url)
+            return (try decode(from: data, baseURL: url), data)
+        }
+        let requestURL = githubTarget(from: url)?.apiURL ?? url
+        var request = URLRequest(url: requestURL)
+        request.setValue("LiveContainer", forHTTPHeaderField: "User-Agent")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if requestURL.host == "api.github.com" {
+            request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+        }
+        let (data, response) = try await URLSession.shared.data(for: request)
         if let httpResponse = response as? HTTPURLResponse,
            !(200...299).contains(httpResponse.statusCode) {
-            throw NSError(domain: "AltStoreSource", code: httpResponse.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(httpResponse.statusCode)"])
+            if httpResponse.statusCode == 403 || httpResponse.statusCode == 429 {
+                throw NSError(domain: "AltStoreSource", code: httpResponse.statusCode,
+                              userInfo: [NSLocalizedDescriptionKey: "请求过于频繁或被源站限制（HTTP \(httpResponse.statusCode)），稍后再刷新"])
+            }
+            throw NSError(domain: "AltStoreSource", code: httpResponse.statusCode,
+                          userInfo: [NSLocalizedDescriptionKey: "HTTP \(httpResponse.statusCode)"])
         }
-        let source = try decode(from: data, baseURL: url)
-        return (source, data)
+        return (try decode(from: data, baseURL: url), data)
     }
-    
+
     static func decode(from data: Data, baseURL: URL) throws -> AltStoreSource {
-        try decodeSource(from: data, baseURL: baseURL)
+        let object = try parseJSON(from: data)
+        if let target = githubTarget(from: baseURL) {
+            return try decodeGitHub(object, target: target)
+        }
+        return try decodeGeneric(object, baseURL: baseURL)
     }
-    
-    private static func decodeSource(from data: Data, baseURL: URL) throws -> AltStoreSource {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .custom({ decoder in
-            let container = try decoder.singleValueContainer()
-            let rawValue = try container.decode(String.self)
-            if let isoDate = ISO8601DateFormatter().date(from: rawValue) {
-                return isoDate
-            }
-            let shortFormatter = DateFormatter()
-            shortFormatter.dateFormat = "yyyy-MM-dd"
-            if let shortDate = shortFormatter.date(from: rawValue) {
-                return shortDate
-            }
-            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Invalid date format: \(rawValue)")
-        })
-        
-        let response = try decoder.decode(AltStoreSourceResponse.self, from: data)
-        guard let name = response.name else {
-            throw NSError(domain: "AltStoreSource", code: 0, userInfo: [NSLocalizedDescriptionKey: "lc.sources.error.malformed".loc])
+
+    /// Tolerant JSON parsing for real-world sources. Some ESign-style
+    /// endpoints return a BOM, wrap JSON in HTML/JSONP, embed raw
+    /// newlines inside strings, or leave trailing commas — all of which
+    /// make strict JSONSerialization reject the whole source.
+    static func parseJSON(from data: Data) throws -> Any {
+        if let object = try? JSONSerialization.jsonObject(with: data) {
+            return object
         }
-        let apps = (response.apps ?? []).compactMap { appResponse in
-            buildApp(from: appResponse, baseURL: baseURL, fallbackTint: response.tintColor)
+        guard var text = String(data: data, encoding: .utf8)
+                ?? String(data: data, encoding: .isoLatin1) else {
+            throw NSError(domain: "AltStoreSource", code: 0,
+                          userInfo: [NSLocalizedDescriptionKey: "无法解析这个软件源：返回内容不是有效的 JSON"])
         }
+        if text.hasPrefix("\u{FEFF}") {
+            text.removeFirst()
+        }
+        // Extract the JSON payload from HTML / JSONP wrappers.
+        if let start = text.firstIndex(where: { $0 == "{" || $0 == "[" }) {
+            let closing: Character = text[start] == "{" ? "}" : "]"
+            if let end = text.lastIndex(of: closing), end > start {
+                text = String(text[start...end])
+            } else {
+                text = String(text[start...])
+            }
+        }
+        if let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) {
+            return object
+        }
+        let repaired = repairJSON(text)
+        do {
+            return try JSONSerialization.jsonObject(with: Data(repaired.utf8))
+        } catch {
+            throw NSError(domain: "AltStoreSource", code: 0,
+                          userInfo: [NSLocalizedDescriptionKey: "无法解析这个软件源：返回内容不是有效的 JSON"])
+        }
+    }
+
+    /// Escape raw control characters inside string literals and drop
+    /// trailing commas before `]` / `}`.
+    private static func repairJSON(_ text: String) -> String {
+        var result = ""
+        result.reserveCapacity(text.count)
+        var inString = false
+        var escaped = false
+        let characters = Array(text)
+        for (index, character) in characters.enumerated() {
+            if inString {
+                if escaped {
+                    result.append(character)
+                    escaped = false
+                } else if character == "\\" {
+                    result.append(character)
+                    escaped = true
+                } else if character == "\"" {
+                    result.append(character)
+                    inString = false
+                } else if character == "\n" {
+                    result += "\\n"
+                } else if character == "\r" {
+                    result += "\\r"
+                } else if character == "\t" {
+                    result += "\\t"
+                } else if let scalar = character.unicodeScalars.first,
+                          character.unicodeScalars.count == 1, scalar.value < 0x20 {
+                    result += String(format: "\\u%04x", scalar.value)
+                } else {
+                    result.append(character)
+                }
+            } else if character == "\"" {
+                result.append(character)
+                inString = true
+            } else if character == "," {
+                // Skip a trailing comma directly before ] or }.
+                var next = index + 1
+                while next < characters.count, characters[next].isWhitespace {
+                    next += 1
+                }
+                if next < characters.count, characters[next] == "]" || characters[next] == "}" {
+                    continue
+                }
+                result.append(character)
+            } else {
+                result.append(character)
+            }
+        }
+        return result
+    }
+
+    /// URL parsing that percent-encodes characters URL(string:) rejects,
+    /// e.g. unencoded Chinese file names in download/icon links
+    /// (`.../全能签.ipa`). Existing `%XX` escapes are left untouched.
+    static func flexibleURL(from string: String) -> URL? {
+        let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let url = URL(string: trimmed), url.scheme != nil,
+           trimmed.unicodeScalars.allSatisfy({ $0.isASCII }) {
+            return url
+        }
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/?#[]@!$&'()*+,;=%")
+        guard let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: allowed) else {
+            return URL(string: trimmed)
+        }
+        return URL(string: encoded)
+    }
+
+    // MARK: - Generic / AltStore / ESign JSON
+
+    private static func decodeGeneric(_ object: Any, baseURL: URL) throws -> AltStoreSource {
+        var root: JSONObject = [:]
+        var rawApps: [JSONObject] = []
+        if let array = object as? [Any] {
+            rawApps = array.compactMap { $0 as? JSONObject }
+        } else if let dict = object as? JSONObject {
+            root = dict
+            for key in ["apps", "data", "list", "results", "items"] {
+                if let array = dict[key] as? [Any] {
+                    rawApps = array.compactMap { $0 as? JSONObject }
+                    break
+                }
+            }
+            // Some sources nest the catalogue one level deeper,
+            // e.g. { "data": { "apps": [...] } }.
+            if rawApps.isEmpty {
+                for key in ["data", "result", "source"] {
+                    guard let nested = dict[key] as? JSONObject else { continue }
+                    for nestedKey in ["apps", "list", "items"] {
+                        if let array = nested[nestedKey] as? [Any] {
+                            rawApps = array.compactMap { $0 as? JSONObject }
+                            break
+                        }
+                    }
+                    if !rawApps.isEmpty { break }
+                }
+            }
+            // A single-app JSON object.
+            if rawApps.isEmpty, string(in: dict, keys: ["downloadURL", "downloadUrl", "ipaUrl"]) != nil {
+                rawApps = [dict]
+            }
+        }
+        guard !rawApps.isEmpty else {
+            throw NSError(domain: "AltStoreSource", code: 0,
+                          userInfo: [NSLocalizedDescriptionKey: "无法解析这个软件源"])
+        }
+
+        let fallbackTint = string(in: root, keys: ["tintColor", "color"])
+        var orderedKeys: [String] = []
+        var grouped: [String: AltStoreSourceApp] = [:]
+        for rawApp in rawApps {
+            guard let app = buildApp(rawApp, baseURL: baseURL, fallbackTint: fallbackTint) else { continue }
+            // ESign-style sources repeat one app per version. Merge those rows;
+            // variants with different names stay separate.
+            let key = app.bundleIdentifier.lowercased() + "|" + normalizedAppName(app.name)
+            if let existing = grouped[key] {
+                grouped[key] = merge(existing, app)
+            } else {
+                grouped[key] = app
+                orderedKeys.append(key)
+            }
+        }
+        let apps = orderedKeys.compactMap { grouped[$0] }
+        guard !apps.isEmpty else {
+            throw NSError(domain: "AltStoreSource", code: 0,
+                          userInfo: [NSLocalizedDescriptionKey: "无法解析这个软件源"])
+        }
+
+        let name = string(in: root, keys: ["name", "title", "sourceName"])
+            ?? baseURL.host
+            ?? (baseURL.isFileURL ? baseURL.deletingPathExtension().lastPathComponent : "软件源")
         return AltStoreSource(
             name: name,
-            identifier: response.identifier,
-            subtitle: response.subtitle,
-            description: response.description,
-            iconURL: url(for: response.iconURL, baseURL: baseURL),
-            headerURL: url(for: response.headerURL, baseURL: baseURL),
-            tintColor: color(from: response.tintColor),
-            website: url(for: response.website, baseURL: baseURL),
+            identifier: string(in: root, keys: ["identifier", "id", "sourceIdentifier"]),
+            subtitle: string(in: root, keys: ["subtitle"]),
+            description: string(in: root, keys: ["description", "message", "localizedDescription"]),
+            iconURL: url(string(in: root, keys: ["iconURL", "sourceicon", "sourceIcon", "icon", "iconUrl"]), baseURL: baseURL),
+            headerURL: url(string(in: root, keys: ["headerURL", "headerUrl"]), baseURL: baseURL),
+            tintColor: color(from: fallbackTint),
+            website: url(string(in: root, keys: ["website", "homepage", "pageURL", "webSite"]), baseURL: baseURL),
             apps: apps
         )
     }
-    
-    private static func buildApp(from response: AltStoreSourceAppResponse, baseURL: URL, fallbackTint: String?) -> AltStoreSourceApp? {
-        guard let name = response.name,
-              let bundleIdentifier = response.bundleIdentifier else {
-            return nil
+
+    private static func buildApp(_ raw: JSONObject, baseURL: URL, fallbackTint: String?) -> AltStoreSourceApp? {
+        guard let name = string(in: raw, keys: ["name", "title", "appName", "app_name"]) else { return nil }
+        let bundleIdentifier = string(in: raw, keys: ["bundleIdentifier", "bundleId", "bundleID", "bundle_id", "packageName"])
+            ?? "unknown.\(slug(name))"
+        var versions: [AltStoreSourceAppVersion] = []
+        if let nested = raw["versions"] as? [Any] {
+            versions = nested.compactMap { ($0 as? JSONObject).flatMap { buildVersion($0, baseURL: baseURL, fallback: raw) } }
         }
-        
-        let versions = buildVersions(from: response, baseURL: baseURL)
-        let latest = versions.first ?? buildLegacyVersion(from: response, baseURL: baseURL)
-        
+        if versions.isEmpty, let flat = buildVersion(raw, baseURL: baseURL, fallback: raw) {
+            versions = [flat]
+        }
+        guard !versions.isEmpty else { return nil }
+        versions = sortedVersions(versions)
         return AltStoreSourceApp(
             name: name,
             bundleIdentifier: bundleIdentifier,
-            developerName: response.developerName,
-            subtitle: response.subtitle,
-            description: response.localizedDescription ?? response.versionDescription,
-            iconURL: url(for: response.iconURL, baseURL: baseURL),
-            tintColor: color(from: response.tintColor ?? fallbackTint),
-            screenshots: (response.screenshotURLs ?? []).compactMap { url(for: $0, baseURL: baseURL) },
+            developerName: string(in: raw, keys: ["developerName", "developer", "author"]),
+            subtitle: string(in: raw, keys: ["subtitle", "category"]),
+            description: string(in: raw, keys: ["localizedDescription", "description", "versionDescription"]),
+            iconURL: url(string(in: raw, keys: ["iconURL", "iconUrl", "icon_url", "icon", "logo"]), baseURL: baseURL),
+            tintColor: color(from: string(in: raw, keys: ["tintColor", "color"]) ?? fallbackTint),
+            screenshots: screenshotURLs(raw, baseURL: baseURL),
             versions: versions,
-            latestVersion: latest,
-            isBeta: response.beta ?? false
+            latestVersion: versions.first,
+            isBeta: bool(in: raw, keys: ["beta", "isBeta", "prerelease"]) ?? false
         )
     }
-    
-    private static func buildVersions(from response: AltStoreSourceAppResponse, baseURL: URL) -> [AltStoreSourceAppVersion] {
-        guard let versions = response.versions else { return [] }
-        return versions.compactMap { version in
-            guard let versionString = version.version,
-                  let downloadURLString = version.downloadURL,
-                  let downloadURL = url(for: downloadURLString, baseURL: baseURL) else {
-                return nil
-            }
-            return AltStoreSourceAppVersion(
-                version: versionString,
-                buildVersion: version.buildVersion,
-                releaseDate: parseDate(version.date),
-                localizedDescription: version.localizedDescription,
-                downloadURL: downloadURL,
-                size: version.size
-            )
-        }
-    }
-    
-    private static func buildLegacyVersion(from response: AltStoreSourceAppResponse, baseURL: URL) -> AltStoreSourceAppVersion? {
-        guard let versionString = response.version,
-              let downloadURLString = response.downloadURL,
-              let downloadURL = url(for: downloadURLString, baseURL: baseURL) else {
+
+    private static func buildVersion(_ raw: JSONObject, baseURL: URL, fallback: JSONObject) -> AltStoreSourceAppVersion? {
+        guard let downloadString = string(in: raw, keys: ["downloadURL", "downloadUrl", "download_url", "ipaUrl", "ipaURL", "ipa_url", "fileURL", "fileUrl", "url"]),
+              let downloadURL = url(downloadString, baseURL: baseURL) else {
             return nil
         }
+        let version = string(in: raw, keys: ["version", "versionName", "tag", "tagName"]) ?? "未知版本"
+        var sha = string(in: raw, keys: ["sha256", "sha-256", "hash"])
+        if let shaValue = sha, shaValue.lowercased().hasPrefix("sha256:") {
+            sha = String(shaValue.dropFirst("sha256:".count))
+        }
         return AltStoreSourceAppVersion(
-            version: versionString,
-            buildVersion: nil,
-            releaseDate: parseDate(response.versionDate),
-            localizedDescription: response.versionDescription ?? response.localizedDescription,
+            version: version,
+            buildVersion: string(in: raw, keys: ["buildVersion", "buildNumber", "build"]),
+            releaseDate: parseDate(string(in: raw, keys: ["date", "versionDate", "releaseDate", "publishedAt", "updatedAt"])),
+            localizedDescription: string(in: raw, keys: ["localizedDescription", "versionDescription", "description", "changelog", "releaseNotes"])
+                ?? string(in: fallback, keys: ["versionDescription"]),
             downloadURL: downloadURL,
-            size: nil
+            size: int64(in: raw, keys: ["size", "fileSize", "ipaSize"]),
+            minimumOSVersion: string(in: raw, keys: ["minimumOSVersion", "minOSVersion", "minimumVersion"]),
+            sha256: sha,
+            isLocked: (bool(in: raw, keys: ["lock", "locked", "isLocked"]) ?? false)
+                || (bool(in: fallback, keys: ["lock", "locked", "isLocked"]) ?? false),
+            isLanZouCloud: (bool(in: raw, keys: ["isLanZouCloud", "lanzou", "isLanzou"]) ?? false)
+                || (bool(in: fallback, keys: ["isLanZouCloud", "lanzou", "isLanzou"]) ?? false),
+            isPrerelease: bool(in: raw, keys: ["prerelease", "beta", "isBeta"]) ?? false
         )
     }
-    
-    private static func parseDate(_ value: String?) -> Date? {
-        guard let value else { return nil }
-        if let isoDate = ISO8601DateFormatter().date(from: value) {
-            return isoDate
+
+    private static func merge(_ first: AltStoreSourceApp, _ second: AltStoreSourceApp) -> AltStoreSourceApp {
+        var seen = Set<String>()
+        var versions: [AltStoreSourceAppVersion] = []
+        for version in first.versions + second.versions {
+            let key = version.version + "|" + version.downloadURL.absoluteString
+            if seen.insert(key).inserted {
+                versions.append(version)
+            }
         }
-        let shortFormatter = DateFormatter()
-        shortFormatter.dateFormat = "yyyy-MM-dd"
-        return shortFormatter.date(from: value)
+        versions = sortedVersions(versions)
+        let newest = versions.first
+        let newestApp = newest?.downloadURL == second.latestVersion?.downloadURL ? second : first
+        return AltStoreSourceApp(
+            name: first.name,
+            bundleIdentifier: first.bundleIdentifier,
+            developerName: newestApp.developerName ?? first.developerName,
+            subtitle: newestApp.subtitle ?? first.subtitle,
+            description: newestApp.description ?? first.description,
+            iconURL: newestApp.iconURL ?? first.iconURL,
+            tintColor: newestApp.tintColor ?? first.tintColor,
+            screenshots: newestApp.screenshots.isEmpty ? first.screenshots : newestApp.screenshots,
+            versions: versions,
+            latestVersion: newest,
+            isBeta: first.isBeta || second.isBeta
+        )
     }
-    
-    private static func url(for string: String?, baseURL: URL) -> URL? {
-        guard let string = string, !string.isEmpty else { return nil }
-        if let absoluteURL = URL(string: string), absoluteURL.scheme != nil {
+
+    // MARK: - GitHub Releases
+
+    private static func decodeGitHub(_ object: Any, target: GitHubTarget) throws -> AltStoreSource {
+        var releases: [JSONObject] = []
+        if let array = object as? [Any] {
+            releases = array.compactMap { $0 as? JSONObject }
+        } else if let dict = object as? JSONObject {
+            if dict["assets"] != nil {
+                releases = [dict]
+            } else if let message = string(in: dict, keys: ["message"]) {
+                throw NSError(domain: "AltStoreSource", code: 0, userInfo: [NSLocalizedDescriptionKey: message])
+            }
+        }
+
+        var orderedKeys: [String] = []
+        var grouped: [String: AltStoreSourceApp] = [:]
+        let iconURL = URL(string: "https://github.com/\(target.owner).png?size=128")
+        for release in releases {
+            if bool(in: release, keys: ["draft"]) == true { continue }
+            let tag = string(in: release, keys: ["tag_name", "tagName", "name"]) ?? ""
+            let version = tag.hasPrefix("v") || tag.hasPrefix("V") ? String(tag.dropFirst()) : tag
+            let date = parseDate(string(in: release, keys: ["published_at", "created_at"]))
+            let notes = string(in: release, keys: ["body"])
+            let prerelease = bool(in: release, keys: ["prerelease"]) ?? false
+            let assets = (release["assets"] as? [Any] ?? []).compactMap { $0 as? JSONObject }
+            for asset in assets {
+                guard let assetName = string(in: asset, keys: ["name"]),
+                      assetName.lowercased().hasSuffix(".ipa"),
+                      let downloadString = string(in: asset, keys: ["browser_download_url", "downloadURL"]),
+                      let downloadURL = URL(string: downloadString) else {
+                    continue
+                }
+                let shape = assetShape(assetName)
+                let appName = displayName(assetName: assetName, repo: target.repo, assetCount: assets.filter {
+                    (string(in: $0, keys: ["name"]) ?? "").lowercased().hasSuffix(".ipa")
+                }.count)
+                var sha = string(in: asset, keys: ["digest", "sha256"])
+                if let shaValue = sha, shaValue.lowercased().hasPrefix("sha256:") {
+                    sha = String(shaValue.dropFirst("sha256:".count))
+                }
+                let versionEntry = AltStoreSourceAppVersion(
+                    version: version.isEmpty ? "未知版本" : version,
+                    buildVersion: nil,
+                    releaseDate: date,
+                    localizedDescription: notes,
+                    downloadURL: downloadURL,
+                    size: int64(in: asset, keys: ["size"]),
+                    minimumOSVersion: nil,
+                    sha256: sha,
+                    isLocked: false,
+                    isLanZouCloud: false,
+                    isPrerelease: prerelease
+                )
+                let app = AltStoreSourceApp(
+                    name: appName,
+                    bundleIdentifier: "github.\(slug(target.owner)).\(slug(target.repo)).\(slug(shape))",
+                    developerName: target.owner,
+                    subtitle: "\(target.owner)/\(target.repo)",
+                    description: notes,
+                    iconURL: iconURL,
+                    tintColor: nil,
+                    screenshots: [],
+                    versions: [versionEntry],
+                    latestVersion: versionEntry,
+                    isBeta: prerelease
+                )
+                let key = shape.lowercased()
+                if let existing = grouped[key] {
+                    grouped[key] = merge(existing, app)
+                } else {
+                    grouped[key] = app
+                    orderedKeys.append(key)
+                }
+            }
+        }
+
+        let apps = orderedKeys.compactMap { grouped[$0] }
+        guard !apps.isEmpty else {
+            throw NSError(domain: "AltStoreSource", code: 0,
+                          userInfo: [NSLocalizedDescriptionKey: "这个 GitHub 仓库的 Release 里没有找到 IPA 文件"])
+        }
+        return AltStoreSource(
+            name: "\(target.owner)/\(target.repo)",
+            identifier: "github.\(target.owner).\(target.repo)",
+            subtitle: "GitHub Releases",
+            description: nil,
+            iconURL: iconURL,
+            headerURL: nil,
+            tintColor: nil,
+            website: target.pageURL,
+            apps: apps
+        )
+    }
+
+    private static func assetShape(_ assetName: String) -> String {
+        var name = (assetName as NSString).deletingPathExtension
+        // Remove version-like number runs so the same asset across releases groups together.
+        name = name.replacingOccurrences(of: #"[0-9]+(?:[._-][0-9]+)*"#, with: "#", options: .regularExpression)
+        name = name.replacingOccurrences(of: #"[-_ .]+"#, with: "-", options: .regularExpression)
+        return name.trimmingCharacters(in: CharacterSet(charactersIn: "-#"))
+    }
+
+    private static func displayName(assetName: String, repo: String, assetCount: Int) -> String {
+        if assetCount <= 1 { return repo }
+        var name = (assetName as NSString).deletingPathExtension
+        name = name.replacingOccurrences(of: #"[-_]?v?[0-9]+(?:\.[0-9]+){1,3}.*$"#, with: "", options: .regularExpression)
+        name = name.replacingOccurrences(of: #"[-_]+$"#, with: "", options: .regularExpression)
+        return name.isEmpty ? repo : name
+    }
+
+    // MARK: - Flexible field helpers
+
+    private static func string(in dict: JSONObject, keys: [String]) -> String? {
+        for key in keys {
+            guard let value = dict[key] else { continue }
+            if let string = value as? String {
+                let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+            } else if let number = value as? NSNumber {
+                return number.stringValue
+            }
+        }
+        return nil
+    }
+
+    private static func int64(in dict: JSONObject, keys: [String]) -> Int64? {
+        for key in keys {
+            guard let value = dict[key] else { continue }
+            if let number = value as? NSNumber { return Int64(number.doubleValue.rounded()) }
+            if let string = value as? String, let parsed = parseByteCount(string) {
+                return parsed
+            }
+        }
+        return nil
+    }
+
+    /// Sizes in ESign-style sources are often float strings such as
+    /// "9384755.2" (and occasionally carry a unit). Parse as Double so
+    /// the fractional part is not concatenated into a 10x value.
+    private static func parseByteCount(_ string: String) -> Int64? {
+        let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: ",", with: "")
+        guard !trimmed.isEmpty else { return nil }
+        let lowercased = trimmed.lowercased()
+        var multiplier = 1.0
+        for (unit, factor) in [("gb", 1_000_000_000.0), ("mb", 1_000_000.0), ("kb", 1_000.0),
+                               ("gib", 1_073_741_824.0), ("mib", 1_048_576.0), ("kib", 1_024.0)] {
+            if lowercased.hasSuffix(unit) {
+                multiplier = factor
+                break
+            }
+        }
+        let numericPrefix = trimmed.prefix { $0.isNumber || $0 == "." }
+        guard let value = Double(numericPrefix), value > 0 else { return nil }
+        return Int64((value * multiplier).rounded())
+    }
+
+    private static func bool(in dict: JSONObject, keys: [String]) -> Bool? {
+        for key in keys {
+            guard let value = dict[key] else { continue }
+            if let bool = value as? Bool { return bool }
+            if let number = value as? NSNumber { return number.boolValue }
+            if let string = value as? String {
+                switch string.trimmingCharacters(in: .whitespaces).lowercased() {
+                case "1", "true", "yes": return true
+                case "0", "false", "no", "": return false
+                default: continue
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func screenshotURLs(_ raw: JSONObject, baseURL: URL) -> [URL] {
+        for key in ["screenshotURLs", "screenshots", "screenshotUrls", "screenshotURL"] {
+            if let single = raw[key] as? String, let singleURL = url(single, baseURL: baseURL) {
+                return [singleURL]
+            }
+            guard let array = raw[key] as? [Any] else { continue }
+            let urls = array.compactMap { item -> URL? in
+                if let string = item as? String {
+                    return url(string, baseURL: baseURL)
+                }
+                if let dict = item as? JSONObject {
+                    return url(string(in: dict, keys: ["url", "imageURL", "imageUrl"]), baseURL: baseURL)
+                }
+                return nil
+            }
+            if !urls.isEmpty { return urls }
+        }
+        return []
+    }
+
+    private static func sortedVersions(_ versions: [AltStoreSourceAppVersion]) -> [AltStoreSourceAppVersion] {
+        versions.sorted { lhs, rhs in
+            if let leftDate = lhs.releaseDate, let rightDate = rhs.releaseDate, leftDate != rightDate {
+                return leftDate > rightDate
+            }
+            let comparison = compareVersions(lhs.version, rhs.version)
+            if comparison != .orderedSame {
+                return comparison == .orderedDescending
+            }
+            return (lhs.buildVersion ?? "") > (rhs.buildVersion ?? "")
+        }
+    }
+
+    static func compareVersions(_ lhs: String, _ rhs: String) -> ComparisonResult {
+        let leftParts = lhs.split(whereSeparator: { !$0.isNumber }).map { Int($0) ?? 0 }
+        let rightParts = rhs.split(whereSeparator: { !$0.isNumber }).map { Int($0) ?? 0 }
+        for index in 0..<max(leftParts.count, rightParts.count) {
+            let left = index < leftParts.count ? leftParts[index] : 0
+            let right = index < rightParts.count ? rightParts[index] : 0
+            if left != right {
+                return left > right ? .orderedDescending : .orderedAscending
+            }
+        }
+        return lhs.compare(rhs)
+    }
+
+    private static func normalizedAppName(_ name: String) -> String {
+        name.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func slug(_ value: String) -> String {
+        let allowed = CharacterSet.alphanumerics
+        let mapped = value.lowercased().unicodeScalars.map { allowed.contains($0) ? Character($0) : "-" }
+        let collapsed = String(mapped).replacingOccurrences(of: #"-+"#, with: "-", options: .regularExpression)
+        return collapsed.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+    }
+
+    private static func parseDate(_ value: String?) -> Date? {
+        guard let value, !value.isEmpty else { return nil }
+        let iso = ISO8601DateFormatter()
+        if let date = iso.date(from: value) { return date }
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = iso.date(from: value) { return date }
+        for format in ["yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy-MM-dd", "yyyy/MM/dd HH:mm:ss", "yyyy/MM/dd"] {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.dateFormat = format
+            if let date = formatter.date(from: value) { return date }
+        }
+        return nil
+    }
+
+    private static func url(_ string: String?, baseURL: URL) -> URL? {
+        guard let string, !string.isEmpty else { return nil }
+        if let absoluteURL = flexibleURL(from: string), absoluteURL.scheme != nil {
             return absoluteURL
         }
-        return URL(string: string, relativeTo: baseURL)?.absoluteURL
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/?#[]@!$&'()*+,;=%")
+        let encoded = string.addingPercentEncoding(withAllowedCharacters: allowed) ?? string
+        return URL(string: encoded, relativeTo: baseURL)?.absoluteURL
     }
-    
+
     private static func color(from hex: String?) -> Color? {
-        guard let hex = hex else { return nil }
+        guard let hex else { return nil }
         return Color(hexString: hex)
     }
 }
@@ -455,7 +930,6 @@ private extension Color {
     init?(hexString: String) {
         var cleaned = hexString.trimmingCharacters(in: .whitespacesAndNewlines)
         cleaned = cleaned.replacingOccurrences(of: "#", with: "")
-        
         if cleaned.count == 3 {
             var expanded = ""
             for character in cleaned {
@@ -464,21 +938,16 @@ private extension Color {
             }
             cleaned = expanded
         }
-        
         if cleaned.count == 6 {
             cleaned.append("FF")
         }
-        
-        guard cleaned.count == 8,
-              let value = UInt64(cleaned, radix: 16) else {
+        guard cleaned.count == 8, let value = UInt64(cleaned, radix: 16) else {
             return nil
         }
-        
         let red = Double((value & 0xFF00_0000) >> 24) / 255.0
         let green = Double((value & 0x00FF_0000) >> 16) / 255.0
         let blue = Double((value & 0x0000_FF00) >> 8) / 255.0
         let alpha = Double(value & 0x0000_00FF) / 255.0
-        
         self = Color(red: red, green: green, blue: blue, opacity: alpha)
     }
 }
@@ -503,7 +972,7 @@ struct LCSourcesView: View {
                         Image(systemName: "link.badge.plus")
                             .font(.system(size: 48))
                             .foregroundColor(.secondary)
-                        Text("lc.sources.empty".loc)
+                        Text("还没有软件源，点右上角 + 添加")
                             .multilineTextAlignment(.center)
                             .foregroundStyle(.secondary)
                     }
@@ -519,8 +988,9 @@ struct LCSourcesView: View {
                                     filteredApps: apps,
                                     isFiltering: isFiltering,
                                     isExpanded: expandedSources.contains(item.id),
+                                    installedVersions: installedVersions,
                                     onRefresh: { Task { await viewModel.refreshSource(item) } },
-                                    onInstall: install(app:),
+                                    onInstall: { app, version in install(app: app, version: version) },
                                     onRemove: { sourcePendingRemoval = item },
                                     toggleExpanded: { toggleExpansion(for: item.id) }
                                 )
@@ -530,7 +1000,7 @@ struct LCSourcesView: View {
                             
                             if totalFilteredAppCount == 0 {
                                 VStack(spacing: 8) {
-                                    Text("lc.sources.section.noApps".loc)
+                                    Text("没有找到 App")
                                         .foregroundStyle(.gray)
                                         .multilineTextAlignment(.center)
                                 }
@@ -543,19 +1013,19 @@ struct LCSourcesView: View {
                     }
                 }
             }
-            .navigationTitle("lc.tabView.sources".loc)
+            .navigationTitle("软件源")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     if viewModel.isRefreshingAll {
                         ProgressView()
                     } else {
-                        Button("lc.sources.refreshAll".loc, systemImage: "arrow.clockwise") {
+                        Button("刷新全部", systemImage: "arrow.clockwise") {
                             Task { await viewModel.refreshAllSources() }
                         }
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("lc.sources.addSource".loc, systemImage: "plus") {
+                    Button("添加软件源", systemImage: "plus") {
                         isManagingSources = true
                     }
                 }
@@ -570,7 +1040,7 @@ struct LCSourcesView: View {
         } message: {
             Text(errorMessage ?? "")
         }
-        .alert("lc.sources.removeConfirmation.title".loc, isPresented: Binding(
+        .alert("删除软件源？", isPresented: Binding(
             get: { sourcePendingRemoval != nil },
             set: { if !$0 { sourcePendingRemoval = nil } })
         ) {
@@ -585,9 +1055,9 @@ struct LCSourcesView: View {
             }
         } message: {
             if let name = sourcePendingRemoval?.displayName {
-                Text("lc.sources.removeConfirmation.message %@".localizeWithFormat(name))
+                Text("确定要删除「\(name)」吗？")
             } else {
-                Text("lc.sources.removeConfirmation.message %@".localizeWithFormat(""))
+                Text("确定要删除这个软件源吗？")
             }
         }
         .sheet(isPresented: $isManagingSources) {
@@ -640,6 +1110,14 @@ struct LCSourcesView: View {
         }
     }
     
+    private var installedVersions: [String: String] {
+        var result: [String: String] = [:]
+        for app in sharedModel.apps + sharedModel.hiddenApps {
+            result[app.bundleIdentifier.lowercased()] = app.version
+        }
+        return result
+    }
+
     private var isFiltering: Bool {
         !searchContext.debouncedQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -687,11 +1165,25 @@ struct LCSourcesView: View {
     }
     
     @MainActor
-    private func install(app: AltStoreSourceApp) {
-        guard let downloadURL = app.latestVersion?.downloadURL else {
-            errorMessage = "lc.sources.error.missingDownload".loc
+    private func install(app: AltStoreSourceApp, version: AltStoreSourceAppVersion?) {
+        guard let version = version ?? app.latestVersion else {
+            errorMessage = "这个版本没有下载地址"
             return
         }
+        guard version.isDirectlyInstallable else {
+            switch version.nonInstallableReason {
+            case "已锁定":
+                errorMessage = "这个版本在源里被锁定（需要解锁码），无法直接安装"
+            case "非直链条目":
+                errorMessage = "这个条目不是 IPA 直链（\(version.downloadURL.scheme ?? "未知")://…），是源里的网页/书签类条目，无法直接安装"
+            case "非 IPA 文件":
+                errorMessage = "这个条目下载的是 .\(version.downloadURL.pathExtension) 文件，不是 IPA，无法直接安装"
+            default:
+                errorMessage = "这个版本是网盘/蓝奏云链接，无法直接安装，请换一个直链版本"
+            }
+            return
+        }
+        let downloadURL = version.downloadURL
         withAnimation {
             DataManager.shared.model.selectedTab = .apps
         }
@@ -737,6 +1229,8 @@ private struct ManageSourcesSheet: View {
     
     @State private var manualSourceValue = ""
     @State private var isAddingManual = false
+    @State private var isImportingJSON = false
+    @State private var importError: String?
     @State private var sourcePendingRemoval: AltStoreSourcesViewModel.SourceItem?
     @FocusState private var isManualFieldFocused: Bool
     
@@ -745,7 +1239,7 @@ private struct ManageSourcesSheet: View {
             List {
                 Section {
                     if viewModel.sources.isEmpty {
-                        Text("lc.sources.empty".loc)
+                        Text("还没有软件源，点右上角 + 添加")
                             .foregroundStyle(.secondary)
                     } else {
                         ForEach(viewModel.sources, id: \.id) { item in
@@ -766,13 +1260,13 @@ private struct ManageSourcesSheet: View {
                                 Button(role: .destructive) {
                                     sourcePendingRemoval = item
                                 } label: {
-                                    Label("lc.sources.removeSource".loc, systemImage: "trash")
+                                    Label("删除软件源", systemImage: "trash")
                                 }
                             }
                         }
                     }
                 } header: {
-                    Text("lc.sources.manage.current".loc)
+                    Text("当前软件源")
                 }
                 
                 Section {
@@ -791,20 +1285,47 @@ private struct ManageSourcesSheet: View {
                                 ProgressView()
                                     .frame(maxWidth: .infinity)
                             } else {
-                                Text("lc.sources.addSource".loc)
+                                Text("添加软件源")
                                     .frame(maxWidth: .infinity)
                             }
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(manualSourceValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isAddingManual)
+
+                        HStack(spacing: 12) {
+                            Button {
+                                if let pasted = UIPasteboard.general.string, !pasted.isEmpty {
+                                    manualSourceValue = pasted
+                                    attemptManualAdd()
+                                }
+                            } label: {
+                                Label("从剪贴板添加", systemImage: "doc.on.clipboard")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(isAddingManual)
+
+                            Button {
+                                isImportingJSON = true
+                            } label: {
+                                Label("导入 JSON 文件", systemImage: "doc.badge.plus")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(isAddingManual)
+                        }
+
+                        Text("支持 AltStore、轻松签、全能签软件源地址，GitHub 仓库或 Releases 页面链接，以及粘贴/导入的 JSON。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
                     }
                     .padding(.vertical, 4)
                 } header: {
-                    Text("lc.sources.manage.manual".loc)
+                    Text("手动添加")
                 }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle("lc.sources.addSource".loc)
+            .navigationTitle("添加软件源")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("lc.common.close".loc) {
@@ -814,7 +1335,7 @@ private struct ManageSourcesSheet: View {
             }
         }
         .confirmationDialog(
-            "lc.sources.removeConfirmation.title".loc,
+            "删除软件源？",
             isPresented: Binding<Bool>(
                 get: { sourcePendingRemoval != nil },
                 set: { if !$0 { sourcePendingRemoval = nil } }
@@ -829,11 +1350,49 @@ private struct ManageSourcesSheet: View {
                 sourcePendingRemoval = nil
             }
         } message: { item in
-            Text("lc.sources.removeConfirmation.message %@".localizeWithFormat(item.displayName))
+            Text("确定要删除「\(item.displayName)」吗？")
         }
         .navigationViewStyle(StackNavigationViewStyle())
+        .fileImporter(isPresented: $isImportingJSON,
+                      allowedContentTypes: [.json, .plainText, .data],
+                      allowsMultipleSelection: false) { result in
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                do {
+                    let data = try Data(contentsOf: url)
+                    isAddingManual = true
+                    Task {
+                        let error = await viewModel.addImportedSource(
+                            data: data,
+                            suggestedName: url.deletingPathExtension().lastPathComponent
+                        )
+                        isAddingManual = false
+                        if let error {
+                            importError = error
+                        } else {
+                            isPresented = false
+                        }
+                    }
+                } catch {
+                    importError = error.localizedDescription
+                }
+            case .failure(let error):
+                importError = error.localizedDescription
+            }
+        }
+        .alert("lc.common.error".loc, isPresented: Binding(
+            get: { importError != nil },
+            set: { if !$0 { importError = nil } }
+        )) {
+            Button("lc.common.ok".loc, role: .cancel) { importError = nil }
+        } message: {
+            Text(importError ?? "")
+        }
     }
-    
+
     private func resolvedIconURL(for item: AltStoreSourcesViewModel.SourceItem) -> URL? {
         if let icon = item.primaryIconURL {
             return icon
@@ -866,8 +1425,9 @@ private struct AltStoreSourceSectionView: View {
     let filteredApps: [AltStoreSourceApp]
     let isFiltering: Bool
     let isExpanded: Bool
+    let installedVersions: [String: String]
     let onRefresh: () -> Void
-    let onInstall: (AltStoreSourceApp) -> Void
+    let onInstall: (AltStoreSourceApp, AltStoreSourceAppVersion?) -> Void
     let onRemove: () -> Void
     let toggleExpanded: () -> Void
     
@@ -891,8 +1451,8 @@ private struct AltStoreSourceSectionView: View {
                     ProgressView()
                 } else {
                     Menu {
-                        Button("lc.sources.refresh".loc, systemImage: "arrow.clockwise", action: onRefresh)
-                        Button("lc.sources.removeSource".loc, systemImage: "trash", role: .destructive, action: onRemove)
+                        Button("刷新", systemImage: "arrow.clockwise", action: onRefresh)
+                        Button("删除软件源", systemImage: "trash", role: .destructive, action: onRemove)
                     } label: {
                         Image(systemName: "ellipsis.circle")
                             .imageScale(.large)
@@ -905,6 +1465,11 @@ private struct AltStoreSourceSectionView: View {
                 Text(subtitle)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
+            } else if let message = item.source?.description, !message.isEmpty {
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3)
             } else if item.source == nil, let host = item.url.host {
                 Text(host)
                     .font(.footnote)
@@ -913,13 +1478,13 @@ private struct AltStoreSourceSectionView: View {
             
             if let error = item.error {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("lc.sources.section.error".loc)
+                    Text("加载失败")
                         .font(.subheadline)
                         .bold()
                     Text(error)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
-                    Button("lc.sources.refresh".loc, action: onRefresh)
+                    Button("刷新", action: onRefresh)
                         .font(.footnote)
                 }
                 .padding()
@@ -930,24 +1495,29 @@ private struct AltStoreSourceSectionView: View {
             } else if let source = item.source, isExpanded || isFiltering {
                 VStack(spacing: 12) {
                     ForEach(filteredApps[0..<min(50, filteredApps.count)]) { app in
-                        LCSourceAppBanner(app: app, source: source, installAction: onInstall)
+                        LCSourceAppBanner(
+                            app: app,
+                            source: source,
+                            installedVersion: installedVersions[app.bundleIdentifier.lowercased()],
+                            installAction: { version in onInstall(app, version) }
+                        )
                     }
                     if filteredApps.isEmpty {
                         if source.apps.isEmpty || isFiltering {
-                            Text("lc.sources.section.noApps".loc)
+                            Text("没有找到 App")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     } else if filteredApps.count > 50 {
-                        Text("lc.sources.section.tooManyApps".loc)
+                        Text("App 太多，只显示前 50 个，请用搜索缩小范围")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
             } else if item.isLoading {
-                ProgressView("lc.sources.loading".loc)
+                ProgressView("加载中…")
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
@@ -957,7 +1527,8 @@ private struct AltStoreSourceSectionView: View {
 private struct LCSourceAppBanner: View {
     let app: AltStoreSourceApp
     let source: AltStoreSource
-    let installAction: (AltStoreSourceApp) -> Void
+    let installedVersion: String?
+    let installAction: (AltStoreSourceAppVersion?) -> Void
     
     @AppStorage("dynamicColors") private var dynamicColors = true
     @Environment(\.colorScheme) var colorScheme
@@ -981,12 +1552,45 @@ private struct LCSourceAppBanner: View {
         guard let latest = app.latestVersion else {
             return app.bundleIdentifier
         }
+        var parts = [latest.version]
         if let build = latest.buildVersion, !build.isEmpty {
-            return "\(latest.version) (\(build)) • \(app.bundleIdentifier)"
+            parts[0] += " (\(build))"
         }
-        return "\(latest.version) • \(app.bundleIdentifier)"
+        if let size = latest.size, size > 0 {
+            parts.append(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
+        }
+        if app.versions.count > 1 {
+            parts.append("\(app.versions.count) 个版本")
+        }
+        parts.append(app.bundleIdentifier)
+        return parts.joined(separator: " • ")
     }
     
+    private var installTitle: String {
+        guard let installedVersion, let latest = app.latestVersion else {
+            return "lc.common.install".loc
+        }
+        switch AltStoreSourceLoader.compareVersions(latest.version, installedVersion) {
+        case .orderedDescending: return "更新"
+        case .orderedSame: return "重装"
+        case .orderedAscending: return "lc.common.install".loc
+        }
+    }
+
+    private func versionLabel(_ version: AltStoreSourceAppVersion) -> String {
+        var parts = [version.version]
+        if let build = version.buildVersion, !build.isEmpty {
+            parts.append("(\(build))")
+        }
+        if let size = version.size, size > 0 {
+            parts.append(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
+        }
+        if let reason = version.nonInstallableReason {
+            parts.append(reason)
+        }
+        return parts.joined(separator: " • ")
+    }
+
     private var subtitleText: String {
         if let subtitle = app.subtitle, !subtitle.isEmpty {
             return subtitle
@@ -997,6 +1601,15 @@ private struct LCSourceAppBanner: View {
         return ""
     }
     
+    private var installLabel: some View {
+        Text(installTitle)
+            .bold()
+            .foregroundColor(.white)
+            .lineLimit(1)
+            .frame(height: 32)
+            .minimumScaleFactor(0.1)
+    }
+
     var body: some View {
         HStack {
             HStack(alignment: .center, spacing: 12) {
@@ -1008,7 +1621,7 @@ private struct LCSourceAppBanner: View {
                         Text(app.name)
                             .font(.system(size: 16)).bold()
                         if app.isBeta {
-                            Text("lc.sources.badge.beta".loc.uppercased())
+                            Text("测试版".uppercased())
                                 .font(.system(size: 9, weight: .heavy))
                                 .foregroundColor(.white)
                                 .padding(.horizontal, 6)
@@ -1030,17 +1643,30 @@ private struct LCSourceAppBanner: View {
             }
             .allowsHitTesting(false)
             Spacer()
-            Button {
-                installAction(app)
-            } label: {
-                Text("lc.common.install".loc)
-                    .bold()
-                    .foregroundColor(.white)
-                    .lineLimit(1)
-                    .frame(height: 32)
-                    .minimumScaleFactor(0.1)
+            Group {
+                if app.versions.count > 1 {
+                    Menu {
+                        ForEach(app.versions) { version in
+                            Button {
+                                installAction(version)
+                            } label: {
+                                Label(versionLabel(version),
+                                      systemImage: version.isDirectlyInstallable ? "arrow.down.circle" : "lock")
+                            }
+                            .disabled(!version.isDirectlyInstallable)
+                        }
+                    } label: {
+                        installLabel
+                    }
+                } else {
+                    Button {
+                        installAction(app.latestVersion)
+                    } label: {
+                        installLabel
+                    }
+                    .buttonStyle(BasicButtonStyle())
+                }
             }
-            .buttonStyle(BasicButtonStyle())
             .padding()
             .frame(idealWidth: 70)
             .frame(height: 32)
