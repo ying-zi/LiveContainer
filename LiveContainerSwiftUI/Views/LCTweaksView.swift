@@ -22,6 +22,21 @@ struct LCTweakItem : Hashable {
     }
 
     static let disabledSuffix = ".disabled"
+
+    // .deb 解包出的同名 .plist 是插件的 MobileSubstrate filter 配置，
+    // 只是 dylib 的伴随文件，不是独立插件：不单独显示/开关/计数，
+    // 启停、删除、重命名都跟随同名 dylib。孤儿 plist 同样不显示，
+    // 文件保留不动（可在文件 App 里管理）。
+    static func isCompanionPlist(baseName: String) -> Bool {
+        return baseName.lowercased().hasSuffix(".plist")
+    }
+
+    // 同名伴随 plist 的两种形态（启用/禁用）
+    var companionPlistNames: [String] {
+        guard displayName.lowercased().hasSuffix(".dylib") else { return [] }
+        let stem = String(displayName.dropLast(".dylib".count))
+        return [stem + ".plist", stem + ".plist" + LCTweakItem.disabledSuffix]
+    }
 }
 
 struct LCTweakFolderView : View {
@@ -56,6 +71,7 @@ struct LCTweakFolderView : View {
                 fm.fileExists(atPath: fileUrl.path, isDirectory: &isFolder)
                 let isEnabled = !fileName.hasSuffix(LCTweakItem.disabledSuffix)
                 let baseName = isEnabled ? fileName : String(fileName.dropLast(LCTweakItem.disabledSuffix.count))
+                if !isFolder.boolValue && LCTweakItem.isCompanionPlist(baseName: baseName) { continue }
                 let isFramework = isFolder.boolValue && baseName.hasSuffix(".framework")
                 let isTweak = !isFolder.boolValue && baseName.hasSuffix(".dylib")
                 tmpTweakItems.append(LCTweakItem(fileUrl: fileUrl, isFolder: isFolder.boolValue, isFramework: isFramework, isTweak: isTweak, isEnabled: isEnabled))
@@ -250,6 +266,18 @@ struct LCTweakFolderView : View {
             errorInfo = error.localizedDescription
             return
         }
+        // 伴随 plist 跟随启停：X.plist <-> X.plist.disabled
+        for name in tweakItem.companionPlistNames {
+            let src = baseUrl.appendingPathComponent(name)
+            if fm.fileExists(atPath: src.path) {
+                let stem = String(displayName.dropLast(".dylib".count))
+                let dstName = stem + ".plist" + (enabled ? "" : LCTweakItem.disabledSuffix)
+                if name != dstName {
+                    try? fm.moveItem(at: src, to: baseUrl.appendingPathComponent(dstName))
+                }
+                break
+            }
+        }
         guard let index = tweakItems.firstIndex(of: tweakItem) else {
             return
         }
@@ -263,6 +291,9 @@ struct LCTweakFolderView : View {
             for i in indexSet {
                 let tweakItem = tweakItems[i]
                 try fm.removeItem(at: tweakItem.fileUrl)
+                for name in tweakItem.companionPlistNames {
+                    try? fm.removeItem(at: baseUrl.appendingPathComponent(name))
+                }
                 indexToRemove.append(i)
             }
         } catch {
@@ -287,6 +318,9 @@ struct LCTweakFolderView : View {
         do {
 
             try fm.removeItem(at: tweakItem.fileUrl)
+            for name in tweakItem.companionPlistNames {
+                try? fm.removeItem(at: baseUrl.appendingPathComponent(name))
+            }
             indexToRemove = tweakItems.firstIndex(where: { s in
                 return s == tweakItem
             })
@@ -328,6 +362,20 @@ struct LCTweakFolderView : View {
             errorShow = true
             errorInfo = error.localizedDescription
             return
+        }
+        // 伴随 plist 跟随重命名（保留其启停形态）
+        if tweakItem.displayName.lowercased().hasSuffix(".dylib") {
+            let newStem = newName.lowercased().hasSuffix(".dylib") ? String(newName.dropLast(".dylib".count)) : newName
+            for name in tweakItem.companionPlistNames {
+                let src = baseUrl.appendingPathComponent(name)
+                if fm.fileExists(atPath: src.path) {
+                    let dstName = newStem + ".plist" + (name.hasSuffix(LCTweakItem.disabledSuffix) ? LCTweakItem.disabledSuffix : "")
+                    if name != dstName {
+                        try? fm.moveItem(at: src, to: baseUrl.appendingPathComponent(dstName))
+                    }
+                    break
+                }
+            }
         }
         tweakItems.remove(at: indexToRename)
         let newTweakItem = LCTweakItem(fileUrl: newUrl, isFolder: tweakItem.isFolder, isFramework: tweakItem.isFramework, isTweak: tweakItem.isTweak, isEnabled: tweakItem.isEnabled)
@@ -391,6 +439,7 @@ struct LCTweakFolderView : View {
                 fm.fileExists(atPath: fileUrl.path, isDirectory: &isFolder)
                 let isEnabled = !fileName.hasSuffix(LCTweakItem.disabledSuffix)
                 let baseName = isEnabled ? fileName : String(fileName.dropLast(LCTweakItem.disabledSuffix.count))
+                if !isFolder.boolValue && LCTweakItem.isCompanionPlist(baseName: baseName) { continue }
                 let isFramework = isFolder.boolValue && baseName.hasSuffix(".framework")
                 let isTweak = !isFolder.boolValue && baseName.hasSuffix(".dylib")
                 items.append(LCTweakItem(fileUrl: fileUrl, isFolder: isFolder.boolValue, isFramework: isFramework, isTweak: isTweak, isEnabled: isEnabled))
@@ -436,7 +485,8 @@ struct LCTweakFolderView : View {
                 reloadTweakItems()
                 // 解包后立即走依赖改写+签名（无证书时 signTweaks 直接返回，启动前还会再签）
                 _ = try? await LCUtils.signTweaks(tweakFolderUrl: self.baseUrl, force: false)
-                successInfo = "已导入插件：\(extractedDebNames.joined(separator: "、"))"
+                let pluginNames = extractedDebNames.filter { $0.lowercased().hasSuffix(".dylib") || $0.lowercased().hasSuffix(".framework") }
+                successInfo = "已导入插件：\(pluginNames.joined(separator: "、"))"
                 successShow = true
             }
         } catch {
