@@ -1812,6 +1812,7 @@ private struct LCSourceAppBanner: View {
     
     @AppStorage("dynamicColors") private var dynamicColors = true
     @Environment(\.colorScheme) var colorScheme
+    @State private var showDetail = false
     
     private var primaryColor: Color {
         guard dynamicColors else { return Color("FontColor") }
@@ -1924,7 +1925,8 @@ private struct LCSourceAppBanner: View {
                     }
                 }
             }
-            .allowsHitTesting(false)
+            .contentShape(Rectangle())
+            .onTapGesture { showDetail = true }
             Spacer()
             Group {
                 if app.versions.count > 1 {
@@ -1964,6 +1966,98 @@ private struct LCSourceAppBanner: View {
         .background {
             RoundedRectangle(cornerSize: CGSize(width: 22, height: 22))
                 .fill(backgroundColor)
+        }
+        .sheet(isPresented: $showDetail) {
+            SourceAppDetailSheet(
+                app: app,
+                installTitle: installTitle,
+                metadataText: metadataText,
+                versionLabel: versionLabel,
+                installAction: installAction
+            )
+        }
+    }
+}
+
+/// Entry detail: icon, name, version/size and the full description
+/// (versionDescription etc., line breaks preserved), with the same
+/// install/unlock action as the list row.
+private struct SourceAppDetailSheet: View {
+    let app: AltStoreSourceApp
+    let installTitle: String
+    let metadataText: String
+    let versionLabel: (AltStoreSourceAppVersion) -> String
+    let installAction: (AltStoreSourceAppVersion?) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    private var detailText: String? {
+        let text = app.latestVersion?.localizedDescription ?? app.description ?? app.subtitle
+        guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return text
+    }
+
+    var body: some View {
+        NavigationView {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    HStack(spacing: 14) {
+                        SourceIconView(url: app.iconURL)
+                            .frame(width: 72, height: 72)
+                            .clipShape(RoundedRectangle(cornerRadius: 14))
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(app.name).font(.title3).bold()
+                            Text(metadataText)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                    if let detailText {
+                        Text(detailText)
+                            .font(.body)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    if app.versions.count > 1 {
+                        ForEach(app.versions) { version in
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Text(versionLabel(version)).font(.subheadline)
+                                    Spacer()
+                                    Button(version.hasDownloadURL ? "lc.common.install".loc : "lc.sources.unlock".loc) {
+                                        dismiss()
+                                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                                            installAction(version)
+                                        }
+                                    }
+                                }
+                                if let text = version.localizedDescription,
+                                   !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                                   text != detailText {
+                                    Text(text).font(.footnote).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    } else {
+                        Button(installTitle) {
+                            dismiss()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                                installAction(app.latestVersion)
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .frame(maxWidth: .infinity)
+                    }
+                }
+                .padding()
+            }
+            .navigationTitle(app.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("lc.common.done".loc) { dismiss() }
+                }
+            }
         }
     }
 }
