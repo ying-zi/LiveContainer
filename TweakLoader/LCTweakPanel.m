@@ -398,7 +398,8 @@ static const void *kLCGestureAttachedKey = &kLCGestureAttachedKey;
 
 // ---------- 扫描 ----------
 // 口径与原遍历一致：全局非递归（跳过 TweakLoader 自身），专属递归；
-// .framework 目录算一个插件；.disabled 的也收进来供面板展示。
+// .framework 目录算一个插件；.disabled 的收进来参与去重/加载决策，
+// 但面板不展示（主 App 已关闭即不应用于当前客体，见 rebuildDisplayEntries）。
 + (BOOL)isTweakBaseName:(NSString *)baseName {
     return [baseName hasSuffix:@".dylib"] || [baseName hasSuffix:@".framework"];
 }
@@ -430,7 +431,7 @@ static const void *kLCGestureAttachedKey = &kLCGestureAttachedKey;
         NSString *relative = prefix.length > 0
             ? [prefix stringByAppendingPathComponent:name] : name;
         if ([name hasSuffix:@".disabled"]) {
-            // 与原遍历一致：.disabled 不深入；是插件才收进来展示。
+            // 与原遍历一致：.disabled 不深入；是插件才收进来参与去重。
             NSString *baseRelative = [relative substringToIndex:
                 relative.length - @".disabled".length];
             LCTweakEntry *entry = [self entryWithURL:fileURL
@@ -513,12 +514,10 @@ static const void *kLCGestureAttachedKey = &kLCGestureAttachedKey;
     gKeyByPath = [keyByPath copy];
 }
 
-// 有 order 按 order 混排，未列入的按扫描顺序排最后；已删的自然不在扫描结果里。
-+ (void)rebuildDisplayEntries {
-    if (!gOrder) {
-        gDisplayEntries = [gEntries mutableCopy];
-        return;
-    }
+// 全部条目按 order 混排，未列入的按扫描顺序排最后；已删的自然不在扫描结果里。
+// order 记录包含被面板排除的条目，主 App 重新打开后位置不乱。
++ (NSArray<LCTweakEntry *> *)orderedEntries {
+    if (!gOrder) return gEntries;
     NSMutableDictionary<NSString *, LCTweakEntry *> *byKey = [NSMutableDictionary dictionary];
     for (LCTweakEntry *entry in gEntries) byKey[entry.key] = entry;
     NSMutableArray<LCTweakEntry *> *sorted = [NSMutableArray array];
@@ -533,7 +532,18 @@ static const void *kLCGestureAttachedKey = &kLCGestureAttachedKey;
     for (LCTweakEntry *entry in gEntries) {
         if (![listed containsObject:entry.key]) [sorted addObject:entry];
     }
-    gDisplayEntries = sorted;
+    return sorted;
+}
+
+// 面板只显示明确应用于当前客体的插件：当前客体专属 + 全局未被主 App 关闭的。
+// 主 App 已关闭（.disabled 总开关）直接排除、不置灰；崩溃自愈自动禁用的是
+// gDisabledKeys 而非 .disabled，仍保留显示供面板重新打开。
++ (void)rebuildDisplayEntries {
+    NSMutableArray<LCTweakEntry *> *visible = [NSMutableArray array];
+    for (LCTweakEntry *entry in [self orderedEntries]) {
+        if (!entry.fileDisabled) [visible addObject:entry];
+    }
+    gDisplayEntries = visible;
 }
 
 // ---------- 加载决策 ----------
@@ -580,24 +590,31 @@ static const void *kLCGestureAttachedKey = &kLCGestureAttachedKey;
     [self saveConfig];
 }
 
+// 全部启停只作用于面板可见条目，不动被排除插件的禁用记录。
 + (void)enableAllEntries {
-    [gDisabledKeys removeAllObjects];
+    for (LCTweakEntry *entry in gDisplayEntries) [gDisabledKeys removeObject:entry.key];
     [self saveConfig];
 }
 
 + (void)disableAllEntries {
-    for (LCTweakEntry *entry in gEntries) [gDisabledKeys addObject:entry.key];
+    for (LCTweakEntry *entry in gDisplayEntries) [gDisabledKeys addObject:entry.key];
     [self saveConfig];
 }
 
 + (void)moveDisplayEntryFrom:(NSInteger)from to:(NSInteger)to {
     if (from == to) return;
     LCTweakEntry *entry = gDisplayEntries[(NSUInteger)from];
-    [gDisplayEntries removeObjectAtIndex:(NSUInteger)from];
-    [gDisplayEntries insertObject:entry atIndex:(NSUInteger)to];
+    LCTweakEntry *target = gDisplayEntries[(NSUInteger)to];
+    // 在完整顺序（含被排除条目）里移动，order 记录不丢被排除插件的位置。
+    NSMutableArray<LCTweakEntry *> *full = [[self orderedEntries] mutableCopy];
+    [full removeObject:entry];
+    NSUInteger targetIndex = [full indexOfObject:target];
+    if (to > from) targetIndex += 1;
+    [full insertObject:entry atIndex:targetIndex];
     NSMutableArray<NSString *> *keys = [NSMutableArray array];
-    for (LCTweakEntry *item in gDisplayEntries) [keys addObject:item.key];
+    for (LCTweakEntry *item in full) [keys addObject:item.key];
     gOrder = [keys copy];
+    [self rebuildDisplayEntries];
     [self saveConfig];
 }
 
