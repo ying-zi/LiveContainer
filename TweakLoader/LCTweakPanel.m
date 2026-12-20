@@ -355,7 +355,12 @@ static const void *kLCGestureAttachedKey = &kLCGestureAttachedKey;
                       O_WRONLY | O_CREAT | O_TRUNC, 0644);
     [self installCrashHandlers];
     [self refreshCrashImageTable];
-    [self scheduleGestureMount];
+    // 无可显示插件时不挂三指长按手势：空面板没有任何可操作项，
+    // 手势也不该拦截客体/主 App 自身的三指操作。历史崩溃记录不作例外——
+    // 没有插件了，记录必由插件引起，再看无意义。
+    if (gDisplayEntries.count > 0) {
+        [self scheduleGestureMount];
+    }
     // 启动稳定 60 秒后清连续崩溃计数。
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
@@ -879,6 +884,7 @@ static const void *kLCGestureAttachedKey = &kLCGestureAttachedKey;
 }
 
 + (void)attachGestureToWindow:(UIWindow *)window {
+    if (gDisplayEntries.count == 0) return;
     if (!window || window == gPanelWindow) return;
     if (objc_getAssociatedObject(window, kLCGestureAttachedKey)) return;
     objc_setAssociatedObject(window, kLCGestureAttachedKey, @YES,
@@ -915,6 +921,7 @@ static const void *kLCGestureAttachedKey = &kLCGestureAttachedKey;
 
 // ---------- 面板窗口 ----------
 + (void)presentPanel {
+    if (gDisplayEntries.count == 0) return;
     if (gPanelWindow || gPanelAnimating) return;
     UIWindow *guest = [self guestWindow];
     gGuestWindow = guest;
