@@ -59,6 +59,14 @@ static NSString *LCTweakPanelLocalized(NSString *key) {
             @"lc.tweakPanel.detailStreak %@ %@": @[@"连续崩溃：总计 %@ 次，可疑插件 %@ 次", @"Consecutive crashes: %@ total, %@ from suspect tweak"],
             @"lc.tweakPanel.detailFrames": @[@"栈帧：", @"Stack Frames:"],
             @"lc.common.none": @[@"无", @"None"],
+            @"lc.tweakPanel.exportCrashLog": @[@"导出崩溃日志", @"Export Crash Log"],
+            @"lc.tweakPanel.exportApp %@": @[@"App：%@", @"App: %@"],
+            @"lc.tweakPanel.exportBundleID %@": @[@"Bundle ID：%@", @"Bundle ID: %@"],
+            @"lc.tweakPanel.exportLCVersion %@": @[@"LiveContainer 版本：%@", @"LiveContainer Version: %@"],
+            @"lc.tweakPanel.exportTime %@": @[@"导出时间：%@", @"Exported: %@"],
+            @"lc.tweakPanel.exportTweaks": @[@"当前插件：", @"Current Tweaks:"],
+            @"lc.tweakPanel.enabled": @[@"已启用", @"Enabled"],
+            @"lc.tweakPanel.disabled": @[@"已禁用", @"Disabled"],
         };
     });
     NSArray<NSString *> *pair = fallback[key];
@@ -68,6 +76,8 @@ static NSString *LCTweakPanelLocalized(NSString *key) {
     BOOL chinese = [preferred hasPrefix:@"zh"];
     return pair[chinese ? 0 : 1];
 }
+
+static NSString *LCDateString(NSTimeInterval time);
 
 // ---------- 插件条目 ----------
 @interface LCTweakEntry : NSObject
@@ -126,6 +136,8 @@ static NSString *LCTweakPanelLocalized(NSString *key) {
 + (BOOL)crashDisableAll;
 + (void)setCrashDisableAll:(BOOL)value;
 + (NSArray<NSDictionary *> *)crashRecords;
++ (NSString *)crashLogExportText;
++ (NSString *)crashLogExportFileName;
 + (void)closePanel;
 - (void)handlePanelGesture:(UILongPressGestureRecognizer *)gesture;
 - (void)windowDidBecomeKey:(NSNotification *)note;
@@ -689,6 +701,88 @@ static const void *kLCGestureAttachedKey = &kLCGestureAttachedKey;
 + (BOOL)crashDisableAll { return gCrashDisableAll; }
 + (void)setCrashDisableAll:(BOOL)value { gCrashDisableAll = value; [self saveConfig]; }
 + (NSArray<NSDictionary *> *)crashRecords { return gCrashRecords; }
+
+// ---------- 崩溃日志导出 ----------
+// 纯文本：App 信息、LiveContainer 版本、导出时间、当前插件及开关状态、
+// 全部崩溃记录（新到旧）。文案跟随主 App 语言，取词失败回退原文。
++ (NSString *)crashLogExportText {
+    NSBundle *appBundle = NSBundle.mainBundle;
+    NSDictionary *appInfo = appBundle.infoDictionary ?: @{};
+    NSString *appName = appInfo[@"CFBundleDisplayName"] ?: appInfo[@"CFBundleName"]
+        ?: appBundle.bundleIdentifier ?: @"App";
+    NSDictionary *lcInfo = LCPanelMainAppBundle().infoDictionary ?: @{};
+    NSString *lcVersion = lcInfo[@"CFBundleShortVersionString"] ?: @"";
+    NSString *lcBuild = lcInfo[@"CFBundleVersion"] ?: @"";
+    if (lcBuild.length > 0 && ![lcBuild isEqualToString:lcVersion]) {
+        lcVersion = [NSString stringWithFormat:@"%@ (%@)", lcVersion, lcBuild];
+    }
+    NSMutableString *text = [NSMutableString string];
+    [text appendFormat:@"%@\n", [NSString stringWithFormat:
+        LCTweakPanelLocalized(@"lc.tweakPanel.exportApp %@"), appName]];
+    [text appendFormat:@"%@\n", [NSString stringWithFormat:
+        LCTweakPanelLocalized(@"lc.tweakPanel.exportBundleID %@"),
+        appBundle.bundleIdentifier ?: @""]];
+    [text appendFormat:@"%@\n", [NSString stringWithFormat:
+        LCTweakPanelLocalized(@"lc.tweakPanel.exportLCVersion %@"), lcVersion]];
+    [text appendFormat:@"%@\n\n", [NSString stringWithFormat:
+        LCTweakPanelLocalized(@"lc.tweakPanel.exportTime %@"),
+        LCDateString(NSDate.date.timeIntervalSince1970)]];
+    [text appendFormat:@"%@\n", LCTweakPanelLocalized(@"lc.tweakPanel.exportTweaks")];
+    if (gDisplayEntries.count == 0) {
+        [text appendFormat:@"%@\n", LCTweakPanelLocalized(@"lc.tweakPanel.noTweaks")];
+    }
+    for (LCTweakEntry *entry in gDisplayEntries) {
+        [text appendFormat:@"- %@ (%@, %@)\n", entry.name,
+            LCTweakPanelLocalized(entry.isGlobal
+                ? @"lc.tweakPanel.global" : @"lc.tweakPanel.appSpecific"),
+            LCTweakPanelLocalized([self entryEnabled:entry]
+                ? @"lc.tweakPanel.enabled" : @"lc.tweakPanel.disabled")];
+    }
+    [text appendFormat:@"\n%@ (%lu)\n",
+        LCTweakPanelLocalized(@"lc.tweakPanel.crashRecords"),
+        (unsigned long)gCrashRecords.count];
+    for (NSInteger i = (NSInteger)gCrashRecords.count - 1; i >= 0; i--) {
+        NSDictionary *record = gCrashRecords[(NSUInteger)i];
+        NSString *suspect = record[@"suspectName"];
+        NSString *action = record[@"action"];
+        [text appendFormat:@"\n[%lu] %@\n",
+            (unsigned long)(gCrashRecords.count - (NSUInteger)i),
+            [NSString stringWithFormat:LCTweakPanelLocalized(@"lc.tweakPanel.detailTime %@"),
+                LCDateString([record[@"time"] doubleValue])]];
+        [text appendFormat:@"%@\n", [NSString stringWithFormat:
+            LCTweakPanelLocalized(@"lc.tweakPanel.detailReason %@"),
+            record[@"reason"] ?: @""]];
+        [text appendFormat:@"%@\n", [NSString stringWithFormat:
+            LCTweakPanelLocalized(@"lc.tweakPanel.detailSuspect %@"),
+            suspect.length > 0 ? suspect : LCTweakPanelLocalized(@"lc.common.none")]];
+        [text appendFormat:@"%@\n", [NSString stringWithFormat:
+            LCTweakPanelLocalized(@"lc.tweakPanel.detailAction %@"),
+            action.length > 0 ? action : LCTweakPanelLocalized(@"lc.common.none")]];
+        [text appendFormat:@"%@\n", [NSString stringWithFormat:
+            LCTweakPanelLocalized(@"lc.tweakPanel.detailStreak %@ %@"),
+            record[@"streakTotal"] ?: @0, record[@"streakSuspectCount"] ?: @0]];
+        NSArray<NSString *> *frames = record[@"frames"];
+        if ([frames isKindOfClass:NSArray.class] && frames.count > 0) {
+            [text appendFormat:@"%@\n", LCTweakPanelLocalized(@"lc.tweakPanel.detailFrames")];
+            for (NSString *frame in frames) [text appendFormat:@"%@\n", frame];
+        }
+    }
+    return text;
+}
+
++ (NSString *)crashLogExportFileName {
+    NSDictionary *appInfo = NSBundle.mainBundle.infoDictionary ?: @{};
+    NSString *appName = appInfo[@"CFBundleDisplayName"] ?: appInfo[@"CFBundleName"]
+        ?: NSBundle.mainBundle.bundleIdentifier ?: @"App";
+    NSCharacterSet *bad = [NSCharacterSet characterSetWithCharactersInString:@"/\\:*?\"<>|"];
+    appName = [[appName componentsSeparatedByCharactersInSet:bad]
+        componentsJoinedByString:@"-"];
+    NSDateFormatter *formatter = [NSDateFormatter new];
+    formatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    formatter.dateFormat = @"yyyyMMdd-HHmmss";
+    return [NSString stringWithFormat:@"%@-crash-log-%@.txt", appName,
+        [formatter stringFromDate:NSDate.date]];
+}
 
 // ---------- 崩溃处置 ----------
 // 启动早期读 pending 并入记录：同插件 2 分钟内连续 ≥2 次禁用它，
@@ -1499,11 +1593,45 @@ static NSString *LCDateString(NSTimeInterval time) {
 
 @end
 
+
+// 分享崩溃日志：写纯文本临时文件，走系统分享面板。无记录时入口不出现。
+static void LCPresentCrashLogShare(UIViewController *viewController,
+                                   UIBarButtonItem *item) {
+    if (LCTweakPanel.crashRecords.count == 0) return;
+    NSString *path = [NSTemporaryDirectory()
+        stringByAppendingPathComponent:LCTweakPanel.crashLogExportFileName];
+    NSError *error = nil;
+    if (![LCTweakPanel.crashLogExportText writeToFile:path atomically:YES
+            encoding:NSUTF8StringEncoding error:&error]) {
+        NSLog(@"[LCTweakPanel] crash log export failed: %@", error);
+        return;
+    }
+    UIActivityViewController *share = [[UIActivityViewController alloc]
+        initWithActivityItems:@[[NSURL fileURLWithPath:path]] applicationActivities:nil];
+    share.popoverPresentationController.barButtonItem = item;
+    [viewController presentViewController:share animated:YES completion:nil];
+}
+
+static UIBarButtonItem *LCCrashLogShareItem(id target, SEL action) {
+    if (LCTweakPanel.crashRecords.count == 0) return nil;
+    UIBarButtonItem *item = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemAction
+                             target:target action:action];
+    item.accessibilityLabel = LCTweakPanelLocalized(@"lc.tweakPanel.exportCrashLog");
+    return item;
+}
+
 @implementation LCrashRecordsViewController
 
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = LCTweakPanelLocalized(@"lc.tweakPanel.crashRecords");
+    self.navigationItem.rightBarButtonItem =
+        LCCrashLogShareItem(self, @selector(shareCrashLog:));
+}
+
+- (void)shareCrashLog:(UIBarButtonItem *)item {
+    LCPresentCrashLogShare(self, item);
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
@@ -1565,6 +1693,8 @@ static NSString *LCDateString(NSTimeInterval time) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = LCTweakPanelLocalized(@"lc.tweakPanel.details");
+    self.navigationItem.rightBarButtonItem =
+        LCCrashLogShareItem(self, @selector(shareCrashLog:));
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
     NSDictionary *record = self.record ?: @{};
     NSString *suspect = record[@"suspectName"];
@@ -1599,6 +1729,11 @@ static NSString *LCDateString(NSTimeInterval time) {
         [textView.topAnchor constraintEqualToAnchor:safe.topAnchor constant:12],
         [textView.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
     ]];
+}
+
+
+- (void)shareCrashLog:(UIBarButtonItem *)item {
+    LCPresentCrashLogShare(self, item);
 }
 
 @end
