@@ -32,6 +32,8 @@ struct LCTweakFolderView : View {
     
     @State private var errorShow = false
     @State private var errorInfo = ""
+    @State private var successShow = false
+    @State private var successInfo = ""
     
     @StateObject private var newFolderInput = InputHelper()
     
@@ -142,6 +144,16 @@ struct LCTweakFolderView : View {
         .navigationTitle(isRoot ? "lc.tabView.tweaks".loc : baseUrl.lastPathComponent)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
+                if isRoot {
+                    Button {
+                        sharedModel.showSettings = true
+                    } label: {
+                        Image(systemName: "gearshape")
+                    }
+                    .accessibilityLabel("lc.tabView.settings".loc)
+                }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
                 if !isTweakSigning && LCSharedUtils.certificatePassword() != nil {
                     Button {
                         Task { await signAllTweaks() }
@@ -187,6 +199,11 @@ struct LCTweakFolderView : View {
         } message: {
             Text(errorInfo)
         }
+        .alert("lc.common.success".loc, isPresented: $successShow) {
+            Button("lc.common.ok".loc, action: {})
+        } message: {
+            Text(successInfo)
+        }
         .textFieldAlert(
             isPresented: $newFolderInput.show,
             title: "lc.common.enterNewFolderName".loc,
@@ -211,7 +228,7 @@ struct LCTweakFolderView : View {
                 renameFileInput.close(result: "")
             }
         )
-        .betterFileImporter(isPresented: $choosingTweak, types: [.dylib, .lcFramework, /*.deb*/], multiple: true, callback: { fileUrls in
+        .betterFileImporter(isPresented: $choosingTweak, types: [.dylib, .lcFramework, .deb], multiple: true, callback: { fileUrls in
             Task { await startInstallTweak(fileUrls) }
         }, onDismiss: {
             choosingTweak = false
@@ -333,9 +350,10 @@ struct LCTweakFolderView : View {
                 isTweakSigning = false
             }
             
-            try await LCUtils.signTweaks(tweakFolderUrl: self.baseUrl, force: true) { p in
-                isTweakSigning = true
-            }
+            isTweakSigning = true
+            let signedCount = try await LCUtils.signTweaks(tweakFolderUrl: self.baseUrl, force: true)
+            successInfo = signedCount == 0 ? "没有需要签名的插件" : "已签名 \(signedCount) 个插件"
+            successShow = true
 
         } catch {
             errorInfo = error.localizedDescription
@@ -363,15 +381,40 @@ struct LCTweakFolderView : View {
         }
     }
     
+    func reloadTweakItems() {
+        let fm = FileManager()
+        var items: [LCTweakItem] = []
+        if let files = try? fm.contentsOfDirectory(atPath: baseUrl.path) {
+            for fileName in files {
+                let fileUrl = baseUrl.appendingPathComponent(fileName)
+                var isFolder: ObjCBool = false
+                fm.fileExists(atPath: fileUrl.path, isDirectory: &isFolder)
+                let isEnabled = !fileName.hasSuffix(LCTweakItem.disabledSuffix)
+                let baseName = isEnabled ? fileName : String(fileName.dropLast(LCTweakItem.disabledSuffix.count))
+                let isFramework = isFolder.boolValue && baseName.hasSuffix(".framework")
+                let isTweak = !isFolder.boolValue && baseName.hasSuffix(".dylib")
+                items.append(LCTweakItem(fileUrl: fileUrl, isFolder: isFolder.boolValue, isFramework: isFramework, isTweak: isTweak, isEnabled: isEnabled))
+            }
+        }
+        tweakItems = items
+    }
+
     func startInstallTweak(_ urls: [URL]) async {
         do {
             let fm = FileManager()
             // we will sign later before app launch
-            
+            var extractedDebNames: [String] = []
+
             for fileUrl in urls {
-                // handle deb file
                 if(!fileUrl.isFileURL) {
                     throw "lc.tweakView.notFileError %@".localizeWithFormat(fileUrl.lastPathComponent)
+                }
+                // .deb 插件包：解包提取 dylib/plist/依赖库到当前文件夹，不保留 .deb 本体
+                if fileUrl.lastPathComponent.lowercased().hasSuffix(".deb") {
+                    let names = try LCUtils.extractDebTweak(at: fileUrl, to: self.baseUrl)
+                    extractedDebNames.append(contentsOf: names)
+                    try? fm.removeItem(at: fileUrl)
+                    continue
                 }
                 let toPath = self.baseUrl.appendingPathComponent(fileUrl.lastPathComponent)
                 try fm.moveItem(at: fileUrl, to: toPath)
@@ -381,11 +424,24 @@ struct LCTweakFolderView : View {
 
                 let isFramework = toPath.lastPathComponent.hasSuffix(".framework")
                 let isTweak = toPath.lastPathComponent.hasSuffix(".dylib")
-                self.tweakItems.append(LCTweakItem(fileUrl: toPath, isFolder: false, isFramework: isFramework, isTweak: isTweak, isEnabled: true))
+                self.tweakItems.append(LCTweakItem(fileUrl: toPath, isFolder: isFramework, isFramework: isFramework, isTweak: isTweak, isEnabled: true))
+            }
+            if !extractedDebNames.isEmpty {
+                for name in extractedDebNames where name.hasSuffix(".dylib") || name.hasSuffix(".framework") {
+                    let path = self.baseUrl.appendingPathComponent(name)
+                    LCParseMachO((path.path as NSString).utf8String, false) { p, header, _, _, _ in
+                        LCPatchAddRPath(p, header);
+                    }
+                }
+                reloadTweakItems()
+                // 解包后立即走依赖改写+签名（无证书时 signTweaks 直接返回，启动前还会再签）
+                _ = try? await LCUtils.signTweaks(tweakFolderUrl: self.baseUrl, force: false)
+                successInfo = "已导入插件：\(extractedDebNames.joined(separator: "、"))"
+                successShow = true
             }
         } catch {
             errorInfo = error.localizedDescription
-            errorShow = true            
+            errorShow = true
             return
         }
     }
