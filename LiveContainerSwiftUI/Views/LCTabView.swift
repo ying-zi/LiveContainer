@@ -26,7 +26,7 @@ struct LCTabView: View {
             if DataManager.shared.model.multiLCStatus != 2 {
                 LCSourcesView()
                     .tabItem {
-                        Label("lc.tabView.sources".loc, systemImage: "books.vertical")
+                        Label("软件源", systemImage: "books.vertical")
                     }
                     .tag(LCTabIdentifier.sources)
             }
@@ -43,11 +43,18 @@ struct LCTabView: View {
                     .tag(LCTabIdentifier.tweaks)
             }
             
-            LCSettingsView()
-                .tabItem {
-                    Label("lc.tabView.settings".loc, systemImage: "gearshape.fill")
-                }
-                .tag(LCTabIdentifier.settings)
+            // LC2/LC3 have no Tweaks tab, so keep Settings as a tab there.
+            // The main instance opens Settings from the Tweaks gear instead.
+            if DataManager.shared.model.multiLCStatus == 2 {
+                LCSettingsView()
+                    .tabItem {
+                        Label("lc.tabView.settings".loc, systemImage: "gearshape.fill")
+                    }
+                    .tag(LCTabIdentifier.settings)
+            }
+        }
+        .fullScreenCover(isPresented: $sharedModel.showSettings) {
+            LCSettingsView(dismissable: true)
         }
         .downloadAlert(helper: downloadHelper)
         .environmentObject(downloadHelper)
@@ -133,7 +140,11 @@ struct LCTabView: View {
             case "livecontainer-launch", "install", "open-web-page", "open-url":
                 sharedModel.selectedTab = .apps
             case "certificate":
-                sharedModel.selectedTab = .settings
+                if DataManager.shared.model.multiLCStatus == 2 {
+                    sharedModel.selectedTab = .settings
+                } else {
+                    sharedModel.showSettings = true
+                }
             case "source":
                 sharedModel.selectedTab = .sources
             default:
