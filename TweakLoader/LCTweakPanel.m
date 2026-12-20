@@ -83,6 +83,14 @@ static NSString *LCTweakPanelLocalized(NSString *key) {
 
 @interface LCTweakPanelViewController : UIViewController <UITableViewDataSource, UITableViewDelegate>
 @end
+// 大半屏 sheet 容器：背景轻微变暗保留客体可见，sheet 高约屏幕 90%、
+// 顶部两角大圆角、底部贴底。内容仍是原面板（标题+向下箭头、列表撑满、
+// 横排全部启停、崩溃自愈），只借形态比例，不加说明文字。
+@interface LCTweakPanelSheetViewController : UIViewController
+@property (nonatomic, strong, readonly) UIView *dimView;
+@property (nonatomic, strong, readonly) UIView *sheetView;
+- (instancetype)initWithContentViewController:(UIViewController *)content;
+@end
 @interface LCrashRecordsViewController : UITableViewController
 @end
 @interface LCrashDetailViewController : UIViewController
@@ -932,30 +940,34 @@ static const void *kLCGestureAttachedKey = &kLCGestureAttachedKey;
         window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
     }
     window.windowLevel = UIWindowLevelAlert + 100;
+    window.backgroundColor = UIColor.clearColor;
     LCTweakPanelViewController *panel = [LCTweakPanelViewController new];
-    window.rootViewController = [[UINavigationController alloc]
+    UINavigationController *nav = [[UINavigationController alloc]
         initWithRootViewController:panel];
+    LCTweakPanelSheetViewController *sheet = [[LCTweakPanelSheetViewController alloc]
+        initWithContentViewController:nav];
+    window.rootViewController = sheet;
     gPanelWindow = window;
     gPanelAnimating = YES;
     // 必须先让窗口可见并完成布局，再设置 transform：transform 非 identity 时
     // 窗口给 rootView 赋 frame 会把 center 顶偏，动画落点跑到屏幕外。
     [window makeKeyAndVisible];
     [window layoutIfNeeded];
-    UIView *rootView = window.rootViewController.view;
-    CGFloat height = window.bounds.size.height;
-    // 自下而上滑入 + 淡入，与向下箭头收起方向呼应。
-    rootView.transform = CGAffineTransformMakeTranslation(0, height);
-    rootView.alpha = 0;
+    UIView *sheetView = sheet.sheetView;
+    CGFloat height = sheetView.bounds.size.height;
+    // sheet 自下而上滑入，背景遮罩同步淡入，与向下箭头收起方向呼应。
+    sheetView.transform = CGAffineTransformMakeTranslation(0, height);
+    sheet.dimView.alpha = 0;
     [UIView animateWithDuration:0.32 delay:0
                         options:UIViewAnimationOptionCurveEaseOut |
                                 UIViewAnimationOptionBeginFromCurrentState
                      animations:^{
-        rootView.transform = CGAffineTransformIdentity;
-        rootView.alpha = 1;
+        sheetView.transform = CGAffineTransformIdentity;
+        sheet.dimView.alpha = 1;
     } completion:^(BOOL finished) {
         // 无论动画是否被打断，落点都强制归位，面板稳定停留。
-        rootView.transform = CGAffineTransformIdentity;
-        rootView.alpha = 1;
+        sheetView.transform = CGAffineTransformIdentity;
+        sheet.dimView.alpha = 1;
         gPanelAnimating = NO;
     }];
 }
@@ -964,15 +976,17 @@ static const void *kLCGestureAttachedKey = &kLCGestureAttachedKey;
     UIWindow *window = gPanelWindow;
     if (!window || gPanelAnimating) return;
     gPanelAnimating = YES;
-    UIView *rootView = window.rootViewController.view;
-    CGFloat height = window.bounds.size.height;
-    // 向下滑出 + 淡出，箭头朝下即收回去。
+    LCTweakPanelSheetViewController *sheet =
+        (LCTweakPanelSheetViewController *)window.rootViewController;
+    UIView *sheetView = sheet.sheetView;
+    CGFloat height = sheetView.bounds.size.height;
+    // sheet 向下滑出、遮罩淡出，箭头朝下即收回去。
     [UIView animateWithDuration:0.28 delay:0
                         options:UIViewAnimationOptionCurveEaseIn |
                                 UIViewAnimationOptionBeginFromCurrentState
                      animations:^{
-        rootView.transform = CGAffineTransformMakeTranslation(0, height);
-        rootView.alpha = 0;
+        sheetView.transform = CGAffineTransformMakeTranslation(0, height);
+        sheet.dimView.alpha = 0;
     } completion:^(BOOL finished) {
         if (gPanelWindow == window) gPanelWindow = nil;
         window.hidden = YES;
@@ -982,6 +996,62 @@ static const void *kLCGestureAttachedKey = &kLCGestureAttachedKey;
         gGuestWindow = nil;
         gPanelAnimating = NO;
     }];
+}
+@end
+
+// ---------- 大半屏 sheet 容器 ----------
+@implementation LCTweakPanelSheetViewController {
+    UIViewController *_content;
+    UIView *_dimView;
+    UIView *_sheetView;
+}
+
+- (instancetype)initWithContentViewController:(UIViewController *)content {
+    if (self = [super initWithNibName:nil bundle:nil]) {
+        _content = content;
+    }
+    return self;
+}
+
+- (UIView *)dimView { return _dimView; }
+- (UIView *)sheetView { return _sheetView; }
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = UIColor.clearColor;
+    // 背景轻微变暗，客体内容仍可见。
+    _dimView = [UIView new];
+    _dimView.backgroundColor = [UIColor.blackColor colorWithAlphaComponent:0.35];
+    _dimView.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:_dimView];
+    // sheet 本体：浅灰底（与面板 systemGroupedBackground 一致），
+    // 顶部两角大圆角，底部贴底，高度约屏幕 90%（横屏同比例）。
+    _sheetView = [UIView new];
+    _sheetView.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    _sheetView.layer.cornerRadius = 24;
+    _sheetView.layer.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner;
+    _sheetView.clipsToBounds = YES;
+    _sheetView.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:_sheetView];
+    [self addChildViewController:_content];
+    _content.view.translatesAutoresizingMaskIntoConstraints = NO;
+    [_sheetView addSubview:_content.view];
+    [_content didMoveToParentViewController:self];
+    [NSLayoutConstraint activateConstraints:@[
+        [_dimView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [_dimView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [_dimView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [_dimView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [_sheetView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [_sheetView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [_sheetView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [_sheetView.heightAnchor constraintEqualToAnchor:self.view.heightAnchor
+                                              multiplier:0.90],
+        [_content.view.topAnchor constraintEqualToAnchor:_sheetView.topAnchor],
+        [_content.view.leadingAnchor constraintEqualToAnchor:_sheetView.leadingAnchor],
+        [_content.view.trailingAnchor constraintEqualToAnchor:_sheetView.trailingAnchor],
+        [_content.view.bottomAnchor constraintEqualToAnchor:_sheetView.bottomAnchor],
+    ]];
 }
 
 @end
