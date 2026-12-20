@@ -3,6 +3,8 @@ name: Build Custom IPA
 on:
   push:
     branches: ["custom"]
+    paths-ignore:
+      - "patches/**"
   workflow_dispatch:
 
 permissions:
